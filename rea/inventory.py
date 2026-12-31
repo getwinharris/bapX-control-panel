@@ -2,11 +2,13 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = "docs/docs/reference/cli.md"
@@ -26,14 +28,30 @@ def tracked_path(name, *, output=False):
             raise ValueError(f"Not a checkout directory: {path.relative_to(ROOT)}")
     path /= relative.name
     try:
-        mode = path.lstat().st_mode
+        info = path.lstat()
     except FileNotFoundError:
         if output:
             return path
         raise
-    if not stat.S_ISREG(mode):
-        raise ValueError(f"Not a regular checkout file: {name!r}")
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"Not a single-link regular checkout file: {name!r}")
     return path
+
+
+def write_generated(path, content):
+    """Replace generated content rather than truncating an existing inode."""
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f".{path.name}.", delete=False
+        ) as output:
+            temp_name = output.name
+            output.write(content)
+            os.fchmod(output.fileno(), 0o644)
+        os.replace(temp_name, path)
+    finally:
+        if temp_name is not None:
+            Path(temp_name).unlink(missing_ok=True)
 
 
 def inventory():
@@ -111,7 +129,7 @@ def main():
                for name, content in reports.values()]
     for name, path, content in outputs:
         if action == "generate":
-            path.write_bytes(content.encode())
+            write_generated(path, content.encode())
         elif not path.is_file() or path.read_bytes() != content.encode():
             stale.append(name)
     if stale:
