@@ -1,0 +1,286 @@
+"""Disposable local SMTP quota outcome and unrelated synthetic HTTPS continuity."""
+import http.client
+import imaplib
+import importlib.util
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import smtplib
+import socket
+import ssl
+import tempfile
+import threading
+import time
+from email.message import EmailMessage
+from email import policy
+from uuid import uuid4
+
+# The exact owner-scope fixture owns package provenance and log-safe CLI helpers.
+SPEC = importlib.util.spec_from_file_location(
+    "native_fixture", Path(__file__).with_name("bapx-hestia-api-local.py"))
+native = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(native)
+run, cli, require = native.run, native.cli, native.require
+HESTIA = native.HESTIA
+LOOPBACK = native.LOOPBACK
+
+
+def pin_context(path):
+    pem = path.read_text()
+    match = re.search(r"-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----", pem)
+    require(match is not None, "Missing disposable TLS certificate")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context, ssl.PEM_cert_to_DER_cert(match.group())
+
+
+def pin(sock, expected):
+    require(sock.getpeercert(binary_form=True) == expected, "Local TLS certificate mismatch")
+
+
+def site_health(domain, address, cert, path, marker):
+    context, expected = cert
+    conn = http.client.HTTPSConnection(domain, 443, context=context, timeout=5)
+    try:
+        # Do not resolve the .test DNS name: connect only to verified local IP.
+        sock = socket.create_connection((address, 443), timeout=5)
+        conn.sock = context.wrap_socket(sock, server_hostname=domain)
+        pin(conn.sock, expected)
+        conn.request("GET", path)
+        response = conn.getresponse()
+        require(response.status == 200 and response.read(2048) == marker,
+                "Unrelated synthetic HTTPS site failed")
+    finally:
+        conn.close()
+
+
+class HealthMonitor:
+    def __init__(self, probe):
+        self.probe = probe
+        self.stop = threading.Event()
+        self.failures = []
+        self.samples = 0
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.started = False
+
+    def loop(self):
+        while not self.stop.is_set():
+            try:
+                self.probe()
+            except Exception as exc:
+                self.failures.append(type(exc).__name__)
+            self.samples += 1
+            self.stop.wait(0.5)
+
+    def start(self):
+        self.probe()
+        self.thread.start()
+        self.started = True
+
+    def finish(self):
+        self.stop.set()
+        require(self.started, "Independent HTTPS baseline failed before monitoring")
+        self.thread.join(15)
+        require(not self.thread.is_alive(), "HTTPS monitor did not stop")
+        require(self.samples >= 3 and not self.failures,
+                f"Unrelated HTTPS continuity failed: {len(self.failures)} failed samples")
+        self.probe()
+        print(f"PASS: unrelated synthetic HTTPS continuously sampled ({self.samples} successful probes)")
+
+
+def route(address):
+    result = run("exim", "-bt", address).stdout
+    require("router = localuser" in result and "transport = local_delivery" in result
+            and "remote_smtp" not in result, "Refusing non-local SMTP route")
+
+
+def message(sender, recipient, body):
+    item = EmailMessage()
+    message_id = f"<{uuid4().hex}@{sender.split('@')[1]}>"
+    item["From"], item["To"] = sender, recipient
+    item["Message-ID"], item["Subject"] = message_id, "Disposable quota fixture"
+    item.set_content(body)
+    return message_id, item
+
+
+def smtp_send(sender, password, recipient, item, tls):
+    context, expected = tls
+    with smtplib.SMTP_SSL(LOOPBACK, 465, local_hostname="localhost",
+                          context=context, timeout=10) as smtp:
+        pin(smtp.sock, expected)
+        require(smtp.login(sender, password)[0] == 235, "Local SMTP auth failed")
+        for response in (smtp.mail(sender), smtp.rcpt(recipient)):
+            require(response[0] in (250, 251), "Local SMTP envelope rejected")
+        try:
+            return smtp.data(item.as_bytes(policy=policy.SMTP))
+        except smtplib.SMTPDataError as exc:
+            return exc.smtp_code, exc.smtp_error
+
+
+def search(imap, mid):
+    status, data = imap.search(None, "HEADER", "Message-ID", f'"{mid}"')
+    require(status == "OK", "IMAP search failed")
+    return data[0].split()
+
+
+def delivered(imap, mid):
+    stop = time.monotonic() + 30
+    while True:
+        imap.noop()
+        found = search(imap, mid)
+        if found:
+            require(len(found) == 1, "Duplicate local delivery")
+            return
+        require(time.monotonic() < stop, "Expected local SMTP message not delivered")
+        time.sleep(0.5)
+
+
+def quota_outcome(code, response, recipient, owned_queue):
+    # Never equate SMTP acceptance, absence from inbox or deferred queue with
+    # a final failure. Inspect the exact locally accepted synthetic queue ID.
+    quota = re.compile(rb"quota|mailbox (?:is )?full|would exceed", re.I)
+    if 500 <= code < 600:
+        return "permanent-quota-reject" if quota.search(response) else "unrelated-reject"
+    if code != 250:
+        return "non-final-smtp-response"
+    match = re.search(rb"\bid=([A-Za-z0-9]{6}-[A-Za-z0-9]{6,16}-[A-Za-z0-9]{2,8})\b", response)
+    require(match is not None, "Accepted SMTP message did not identify exact synthetic queue ID")
+    queue_id = match.group(1).decode()
+    owned_queue.append(queue_id)
+    log = Path("/var/log/exim4/mainlog")
+    deadline = time.monotonic() + 30
+    seen_defer = False
+    while time.monotonic() < deadline:
+        lines = [line for line in log.read_bytes().splitlines()
+                 if queue_id.encode() in line.split() and recipient.encode() in line]
+        permanent = any(b" ** " in line and quota.search(line) for line in lines)
+        seen_defer = seen_defer or any(b" == " in line and quota.search(line) for line in lines)
+        queued = queue_id in run("exim", "-bp").stdout.split()
+        if permanent and not queued:
+            return "permanent-quota-failure"
+        if seen_defer and queued:
+            return "quota-deferred-not-final"
+        time.sleep(0.5)
+    return "quota-outcome-unproven"
+
+
+def cleanup_queue(ids):
+    for queue_id in ids:
+        if queue_id in run("exim", "-bp").stdout.split():
+            # Only the ID returned by the single authenticated, local synthetic
+            # message is removed, never a queue sweep. Defer remains a failure.
+            run("exim", "-Mrm", queue_id)
+            require(queue_id not in run("exim", "-bp").stdout.split(),
+                    "Synthetic queued message cleanup failed")
+
+
+def main():
+    native.verify_fixture_runtime()
+    for relative in ("bin/v-add-mail-account", "bin/v-add-mail-domain",
+                     "bin/v-add-web-domain", "bin/v-add-web-domain-ssl"):
+        require((native.SOURCE / relative).read_bytes() == (HESTIA / relative).read_bytes(),
+                f"Installed fixture source mismatch: {relative}")
+    tag = uuid4().hex[:8]
+    web_user, mail_user = f"bmxweb{tag}", f"bmxmail{tag}"
+    site, mail_domain = f"bapx-web-{tag}.test", f"bapx-mail-{tag}.test"
+    sender, recipient = f"sender@{mail_domain}", f"support@{mail_domain}"
+    sender_pw, recipient_pw = ("BapxFixture-" + secrets.token_hex(16) for _ in range(2))
+    for user in (web_user, mail_user):
+        require(not (HESTIA / "data/users" / user).exists()
+                and run("getent", "passwd", user, success=False).returncode == 2,
+                "Synthetic user collision")
+    owned, owned_queue = [], []
+    monitor = None
+    with tempfile.TemporaryDirectory(prefix="bapx-site-health-") as directory:
+        directory = Path(directory)
+        try:
+            cli("v-add-user", web_user, "BapxFixture-" + secrets.token_hex(16),
+                "ci@example.invalid", "default", "bapX synthetic HTTPS health")
+            owned.append(web_user)
+            cli("v-add-web-domain", web_user, site, "", "yes", "none")
+            require(cli("v-list-dns-domain", web_user, site, "json", success=False).returncode == 3,
+                    "Synthetic site unexpectedly has a DNS zone")
+            row = json.loads(cli("v-list-web-domain", web_user, site, "json").stdout)[site]
+            address = row["IP"]
+            parsed = ipaddress.ip_address(address)
+            local = json.loads(run("ip", "-j", "address", "show").stdout)
+            require(any(item.get("local") == str(parsed)
+                        for interface in local for item in interface.get("addr_info", [])),
+                    "Health endpoint is not a local interface address")
+            crt, key = directory / f"{site}.crt", directory / f"{site}.key"
+            run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-sha256", "-days", "1", "-subj", f"/CN={site}",
+                "-addext", f"subjectAltName=DNS:{site}", "-out", str(crt), "-keyout", str(key))
+            cli("v-add-web-domain-ssl", web_user, site, str(directory), "same", "yes")
+            path = f"/bapx-health-{tag}.txt"
+            marker = f"bapX disposable independent HTTPS {tag}\n".encode()
+            root = Path("/home") / web_user / "web" / site / "public_html"
+            require(root.is_dir() and not (root / path[1:]).exists(), "Fixture file collision")
+            (root / path[1:]).write_bytes(marker)
+            (root / path[1:]).chmod(0o644)
+            cert = pin_context(crt)
+            monitor = HealthMonitor(lambda: site_health(site, address, cert, path, marker))
+            monitor.start()
+
+            cli("v-add-user", mail_user, "BapxFixture-" + secrets.token_hex(16),
+                "ci@example.invalid", "default", "bapX synthetic quota fixture")
+            owned.append(mail_user)
+            cli("v-add-mail-domain", mail_user, mail_domain, "no", "no", "no", "2048", "no")
+            cli("v-add-mail-account", mail_user, mail_domain, "sender", sender_pw, "8")
+            cli("v-add-mail-account", mail_user, mail_domain, "support", recipient_pw, "1")
+            require(cli("v-list-dns-domain", mail_user, mail_domain, "json", success=False).returncode == 3,
+                    "Synthetic mail unexpectedly created a DNS zone")
+            quota = json.loads(cli("v-list-mail-account", mail_user, mail_domain, "support", "json").stdout)
+            require(quota["support"]["QUOTA"] == "1", "Mailbox quota is not positive")
+            for addr in (sender, recipient):
+                route(addr)
+            mail_tls = pin_context(HESTIA / "ssl/certificate.crt")
+            first_id, first = message(sender, recipient, "below quota initial")
+            require(smtp_send(sender, sender_pw, recipient, first, mail_tls)[0] == 250,
+                    "Initial SMTP not accepted")
+            context, expected = mail_tls
+            with imaplib.IMAP4_SSL(LOOPBACK, 993, ssl_context=context, timeout=10) as imap:
+                pin(imap.sock, expected)
+                require(imap.login(recipient, recipient_pw)[0] == "OK", "IMAP auth failed")
+                require(imap.select("INBOX")[0] == "OK", "IMAP select failed")
+                delivered(imap, first_id)
+                oversized_id, oversized = message(sender, recipient, ("x" * 70 + "\n") * 30000)
+                code, response = smtp_send(sender, sender_pw, recipient, oversized, mail_tls)
+                outcome = quota_outcome(code, response, recipient, owned_queue)
+                print(f"Observed SMTP over-quota native disposition: {outcome}")
+                imap.noop()
+                require(not search(imap, oversized_id), "Oversize SMTP message was delivered")
+                require(len(search(imap, first_id)) == 1, "Initial mailbox message lost")
+                cleanup_queue(owned_queue)
+                recovery_id, recovery = message(sender, recipient, "below quota recovery")
+                require(smtp_send(sender, sender_pw, recipient, recovery, mail_tls)[0] == 250,
+                        "Recovery SMTP not accepted")
+                delivered(imap, recovery_id)
+                require(len(search(imap, first_id)) == 1 and not search(imap, oversized_id),
+                        "Initial or oversize mailbox state changed")
+                print("PASS: original message preserved and subsequent small SMTP message delivered")
+                require(outcome in ("permanent-quota-reject", "permanent-quota-failure"),
+                        f"SMTP over-quota native disposition: {outcome}; NOT a definitive rejection")
+                print(f"PASS: SMTP over-quota native disposition: {outcome}")
+
+        finally:
+            try:
+                cleanup_queue(owned_queue)
+                if mail_user in owned:
+                    cli("v-delete-user", mail_user, "no")
+                    owned.remove(mail_user)
+                if monitor is not None and monitor.started:
+                    monitor.finish()
+            finally:
+                if monitor is not None:
+                    monitor.stop.set()
+                for user in reversed(owned):
+                    cli("v-delete-user", user, "no")
+
+
+if __name__ == "__main__":
+    main()
