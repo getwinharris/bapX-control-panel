@@ -26,7 +26,7 @@ jobs:
       - name: Checkout exact stable Hestia source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: '6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0'
+          ref: "6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0"
           persist-credentials: false
           submodules: recursive
 
@@ -142,7 +142,7 @@ jobs:
       - name: Checkout exact fixture and Agency staged read
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 'd8467879d486070d8adc5831b72c69f7b71cdb6e'
+          ref: "24d794cad8711c486b1d7719ea2c0dfd45eb742f"
           path: .bapx-api-fixtures
           persist-credentials: false
           sparse-checkout: |
@@ -155,7 +155,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: getwinharris/agency
-          ref: '348cc6b6afa9d24a1a7b13472047b6686de267e6'
+          ref: "348cc6b6afa9d24a1a7b13472047b6686de267e6"
           path: .bapx-agency
           persist-credentials: false
 
