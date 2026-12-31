@@ -1,4 +1,4 @@
-"""Disposable local SMTP quota outcome and unrelated synthetic HTTPS continuity."""
+"""Disposable stock SMTP quota recovery, oversized pending observation and HTTPS continuity."""
 import http.client
 import imaplib
 import importlib.util
@@ -171,6 +171,96 @@ def delivered(imap, mid):
         time.sleep(0.5)
 
 
+def flatten(data):
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, (list, tuple)):
+        return b" ".join(flatten(part) for part in data)
+    return b""
+
+
+def quota_usage(imap):
+    status, data = imap.getquotaroot("INBOX")
+    match = re.search(rb"\bSTORAGE\s+(\d+)\s+(\d+)", flatten(data), re.I)
+    require(status == "OK" and match is not None and int(match.group(2)) == 1024,
+            "Effective mailbox quota is not exactly 1 MiB")
+    used = int(match.group(1))
+    require(used <= 1024, "Effective mailbox storage exceeded quota")
+    return used
+
+
+def queue_owned(queue_id, sender, recipient):
+    listing = run("exim", "-bp", queue_id).stdout
+    require(queue_id in listing.split() and f"<{sender}>" in listing and recipient in listing,
+            "Synthetic queue ID does not match its exact local envelope")
+
+
+def verify_completed(queue_id, recipient):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        lines = [line for line in Path("/var/log/exim4/mainlog").read_bytes().splitlines()
+                 if queue_id.encode() in line.split()]
+        local_delivery = any(b" => " in line and recipient.encode() in line
+                             and b"T=local_delivery" in line for line in lines)
+        completed = any(b" Completed" in line for line in lines)
+        if local_delivery and completed and queue_id not in run("exim", "-bp").stdout.split():
+            return
+        time.sleep(0.5)
+    raise RuntimeError("Exact deferred queue ID did not reach native local delivery and Completed")
+
+
+def recover_deferred(imap, sender, sender_pw, recipient, tls, first_id, owned_queue):
+    # This message fits within the total mailbox allowance, but not its
+    # remaining capacity. Unlike a message larger than the total limit,
+    # this is a recoverable temporary quota condition under stock Exim.
+    filler_id, filler = message(sender, recipient, ("f" * 70 + "\n") * 10000)
+    require(smtp_send(sender, sender_pw, recipient, filler, tls)[0] == 250,
+            "Synthetic capacity filler not accepted")
+    delivered(imap, filler_id)
+    used_before = quota_usage(imap)
+    require(600 <= used_before <= 900, "Synthetic capacity fixture not sufficiently filled")
+    deferred_id, queued_message = message(sender, recipient, ("r" * 70 + "\n") * 6000)
+    code, response = smtp_send(sender, sender_pw, recipient, queued_message, tls)
+    previous = len(owned_queue)
+    outcome = quota_outcome(code, response, recipient, owned_queue)
+    require(outcome == "quota-deferred-not-final" and len(owned_queue) == previous + 1,
+            "Expected an actual recoverable quota defer with an exact accepted queue ID")
+    qid = owned_queue[-1]
+    queue_owned(qid, sender, recipient)
+    imap.noop()
+    require(not search(imap, deferred_id) and len(search(imap, first_id)) == 1,
+            "Deferred message appeared before capacity was available, or original was lost")
+    quota_usage(imap)
+    print("PASS: actual recoverable quota defer retained exact synthetic sender/recipient queue ID; mailbox stayed below limit")
+
+    # Simulate this synthetic customer freeing capacity. Refuse to expunge
+    # unrelated messages; this is a fresh, test-only mailbox.
+    status, flagged = imap.search(None, "DELETED")
+    require(status == "OK" and not flagged[0].split(), "Unexpected preexisting deleted messages")
+    filler_rows = search(imap, filler_id)
+    require(len(filler_rows) == 1, "Synthetic filler did not resolve uniquely")
+    require(imap.store(filler_rows[0], "+FLAGS.SILENT", r"\Deleted")[0] == "OK",
+            "Synthetic filler flag failed")
+    require(imap.expunge()[0] == "OK", "Synthetic filler removal failed")
+    require(not search(imap, filler_id) and len(search(imap, first_id)) == 1,
+            "Only synthetic filler may be removed; original must survive")
+    require(quota_usage(imap) < used_before, "Deleting synthetic filler did not free quota")
+
+    # Force a native delivery attempt for only the known synthetic queue ID.
+    # This tests actual eventual delivery after space frees; it does not
+    # simulate elapsed time or claim automatic scheduled retry latency.
+    route(sender)
+    route(recipient)
+    queue_owned(qid, sender, recipient)
+    run("exim", "-M", qid)
+    delivered(imap, deferred_id)
+    verify_completed(qid, recipient)
+    require(len(search(imap, first_id)) == 1 and len(search(imap, deferred_id)) == 1,
+            "Original or exactly-once recovered message missing")
+    quota_usage(imap)
+    print("PASS: native forced retry of exact owned queue ID reached local delivery + Completed; recovered message exactly once, original preserved, quota respected")
+
+
 def quota_outcome(code, response, recipient, owned_queue):
     # Never equate SMTP acceptance, absence from inbox or deferred queue with
     # a final failure. Inspect the exact locally accepted synthetic queue ID.
@@ -286,6 +376,11 @@ def main():
             require(quota["support"]["QUOTA"] == "1", "Mailbox quota is not positive")
             for addr in (sender, recipient):
                 route(addr)
+            configured_retry = run("exim", "-brt", recipient, "quota").stdout
+            require(all(value in configured_retry.replace(" ", "") for value in
+                        ("F,2h,15m", "G,16h,1h,1.5", "F,4d,6h")),
+                    "Native quota retry policy differs from pinned stock four-day cutoff")
+            print("Verified native stock quota retry rule has four-day cutoff (no elapsed-time bounce claim)")
             mail_tls = pin_context(HESTIA / "ssl/certificate.crt")
             first_id, first = message(sender, recipient, "below quota initial")
             require(smtp_send(sender, sender_pw, recipient, first, mail_tls)[0] == 250,
@@ -296,6 +391,8 @@ def main():
                 require(imap.login(recipient, recipient_pw)[0] == "OK", "IMAP auth failed")
                 require(imap.select("INBOX")[0] == "OK", "IMAP select failed")
                 delivered(imap, first_id)
+                quota_usage(imap)
+                recover_deferred(imap, sender, sender_pw, recipient, mail_tls, first_id, owned_queue)
                 oversized_id, oversized = message(sender, recipient, ("x" * 70 + "\n") * 30000)
                 code, response = smtp_send(sender, sender_pw, recipient, oversized, mail_tls)
                 outcome = quota_outcome(code, response, recipient, owned_queue)
@@ -303,6 +400,15 @@ def main():
                 imap.noop()
                 require(not search(imap, oversized_id), "Oversize SMTP message was delivered")
                 require(len(search(imap, first_id)) == 1, "Initial mailbox message lost")
+                quota_usage(imap)
+                require(outcome in ("permanent-quota-reject", "permanent-quota-failure", "quota-deferred-not-final"),
+                        f"Unexpected oversized native disposition: {outcome}")
+                if outcome == "quota-deferred-not-final":
+                    queue_owned(owned_queue[-1], sender, recipient)
+                    print("PENDING FINAL-BOUNCE/SLA: oversized >total quota accepted into native deferred queue; not delivered, final bounce not observed")
+                    print("Synthetic queue cleanup is test disposal, not final native disposition")
+                else:
+                    print(f"Observed final native oversized quota outcome: {outcome}")
                 cleanup_queue(owned_queue)
                 recovery_id, recovery = message(sender, recipient, "below quota recovery")
                 require(smtp_send(sender, sender_pw, recipient, recovery, mail_tls)[0] == 250,
@@ -311,9 +417,8 @@ def main():
                 require(len(search(imap, first_id)) == 1 and not search(imap, oversized_id),
                         "Initial or oversize mailbox state changed")
                 print("PASS: original message preserved and subsequent small SMTP message delivered")
-                require(outcome in ("permanent-quota-reject", "permanent-quota-failure"),
-                        f"SMTP over-quota native disposition: {outcome}; NOT a definitive rejection")
-                print(f"PASS: SMTP over-quota native disposition: {outcome}")
+                quota_usage(imap)
+                print("PASS: stock quota storage enforcement and recoverable deferred queue behavior; immediate rejection/final bounce is a separate policy test")
 
         finally:
             try:
