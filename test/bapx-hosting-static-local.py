@@ -129,6 +129,7 @@ def materialize(repo, commit, target):
 def fixture_source_only(source):
     verify_oss(source)
     test_local_ip_mapping()
+    test_native_config_guard()
     with tempfile.TemporaryDirectory(prefix="bapx-oss-check-") as scratch:
         root = Path(scratch)
         local = root / "git"
@@ -463,6 +464,28 @@ def quota_downgrade(native, work, site, owned_packages):
     return used
 
 
+def validate_native_config(config):
+    # Exact stable install/hst-install-ubuntu.sh nginx-only settings
+    # (lines 1446-1449). WEB_SSL names the SSL backend, not a boolean.
+    require(config.get("WEB_SYSTEM") == "nginx"
+            and config.get("WEB_SSL") == "openssl"
+            and config.get("WEB_SSL_PORT") == "443",
+            "Expected the scoped nginx/OpenSSL HTTPS disposable Hestia setup")
+
+
+def test_native_config_guard():
+    good = {"WEB_SYSTEM": "nginx", "WEB_SSL": "openssl", "WEB_SSL_PORT": "443"}
+    validate_native_config(good)
+    for bad in ({**good, "WEB_SSL": "yes"}, {**good, "WEB_SSL": "no"},
+                {**good, "WEB_SSL_PORT": "8443"}, {**good, "WEB_SYSTEM": "apache2"}):
+        try:
+            validate_native_config(bad)
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError("Unexpected native SSL configuration was not rejected")
+
+
 def native_main(source, binary, helper):
     native = guarded_native(helper)
     verify_oss(source)
@@ -470,8 +493,7 @@ def native_main(source, binary, helper):
             "Agency Core binary does not report the exact pinned source prefix")
     tag = uuid4().hex[:8]
     original = native.config()
-    require(original["WEB_SYSTEM"] == "nginx" and original["WEB_SSL"] == "yes",
-            "Expected the scoped nginx-only disposable Hestia setup")
+    validate_native_config(original)
     sites, owned_users, owned_packages = [], [], []
     with tempfile.TemporaryDirectory(prefix="bapx-native-hosting-") as directory:
         root = Path(directory)
