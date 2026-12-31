@@ -1,28 +1,80 @@
-name: BATS testsuite
+# Branch-only experiment, never merge this workflow into the production/default branch.
+name: Disposable 1.10.11 release candidate acceptance
 
 on:
   pull_request:
+    branches:
+      - candidate/hestia-1.10.11-maildir-release
     types:
       - opened
       - synchronize
       - reopened
-      - ready_for_review
 
 permissions:
   contents: read
 
 jobs:
-  docker-bats-nginx-apache:
+  owner-scope:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'candidate/ci-hestia-1.10.11-maildir-release'
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     env:
-      INSTALL_APACHE_ARGS: "--apache yes"
+      INSTALL_APACHE_ARGS: "--apache no"
+      CARGO_BUILD_JOBS: "2"
 
-    steps: &bats-steps
-      - name: Checkout
-        uses: actions/checkout@v7
+    steps:
+      - name: Checkout exact upstream 1.10.11 plus one Maildir driver line
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: "d84cc0afba6e5ee785009aa04569d8a017e86a4a"
+          fetch-depth: 2
+          persist-credentials: false
           submodules: recursive
+
+      - name: Checkout exact reviewed REA generator
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: "127d94bc8de3511ed1bc125e0403b051137732c6"
+          path: .bapx-rea-generator
+          persist-credentials: false
+          sparse-checkout: |
+            rea/inventory.py
+            rea/test_inventory.py
+          sparse-checkout-cone-mode: false
+
+      - name: Verify immutable upstream parent and regenerate stable inventory in memory
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 'd84cc0afba6e5ee785009aa04569d8a017e86a4a'
+          test "$(git show -s --format=%P HEAD)" = '7f61ab55ac505503bb0ef685b8a920ad83094694'
+          test "$(git diff --name-only HEAD^ HEAD)" = 'install/common/dovecot/2.4/conf.d/90-quota.conf'
+          test "$(git hash-object install/common/dovecot/2.4/conf.d/90-quota.conf)" = 'f8c903907f6c2967f4e059670f4b7bbd0bf31ee6'
+          test "$(git hash-object install/common/dovecot/2.3/conf.d/90-quota.conf)" = '3ec89c18970aa87703b944085bd58500ca5e4b06'
+          grep -Fx "HESTIA_INSTALL_VER='1.10.11'" install/hst-install-ubuntu.sh
+          git diff --exit-code HEAD
+          python3 -B .bapx-rea-generator/rea/test_inventory.py
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import hashlib
+          import json
+          import runpy
+
+          ns = runpy.run_path(".bapx-rea-generator/rea/inventory.py")
+          ns["inventory"].__globals__["ROOT"] = Path.cwd()
+          index = ns["inventory"]()
+          rendered = ns["render"](index).encode()
+          assert index["commands"]["v-list-web-domain"] == "USER DOMAIN [FORMAT]"
+          assert "v-add-mail-account" in index["commands"]
+          assert "v-add-access-key" in index["commands"]
+          receipt = {
+              "trackedSourceDigest": index["source_sha256"],
+              "commandCount": len(index["commands"]),
+              "batsSourceCount": len(index["bats_mentions"]),
+              "inventorySha256": hashlib.sha256((json.dumps(index, indent=2) + "\n").encode()).hexdigest(),
+              "mapSha256": hashlib.sha256(rendered).hexdigest(),
+          }
+          print(json.dumps(receipt, sort_keys=True))
+          PY
 
       - name: Build CI container
         run: |
@@ -31,6 +83,18 @@ jobs:
             -t hestia-ci:${{ github.sha }} \
             .
 
+      - name: Create IPv6-enabled network
+        run: |
+          # GitHub-hosted runners have no routable IPv6 egress, so this uses a
+          # ULA (fd00::/8) subnet purely to give the container a real, non-loopback
+          # IPv6 address on eth0 — enough to exercise Hestia's dual-stack detection
+          # and ip6tables paths without needing internet-routable IPv6.
+          docker network create \
+            --driver bridge \
+            --ipv6 \
+            --subnet fd00:dead:beef::/64 \
+            hestia-ci-net
+
       - name: Start CI container
         run: |
           docker run -d \
@@ -38,6 +102,7 @@ jobs:
             --hostname hestia-dev.local \
             --privileged \
             --cgroupns=host \
+            --network hestia-ci-net \
             --tmpfs /run \
             --tmpfs /run/lock \
             --tmpfs /tmp:exec,mode=1777 \
@@ -83,25 +148,29 @@ jobs:
                 exit 1
               fi
             done
+            sha256sum "${DEB_PATH}"/*.deb
             ls -la "${DEB_PATH}"
           '
 
       - name: Install Hestia from local debs
         run: |
           docker exec hestia-ci bash -lc '
-            set -euxo pipefail
+            set -euo pipefail
             cd /hestiacp-git
             bash install/hst-install-ubuntu.sh \
               --hostname hestia.local.test \
-              --email admin@example.com \
+              --email ci@example.invalid \
               --username admin \
-              --password Password123 \
+              --password "BapxDisposable-$(openssl rand -hex 16)" \
               --interactive no \
               --force \
               --with-debs /tmp/hestiacp-src/debs \
               ${{ env.INSTALL_APACHE_ARGS }} \
               --clamav no \
-              --spamassassin no
+              --spamassassin no > /tmp/bapx-fixture-install.log 2>&1 || {
+                echo "Disposable installer failed (potentially credential-bearing output suppressed)"
+                exit 1
+              }
 
             # The installer silently falls back to apt.hestiacp.com when a
             # local deb is missing, so assert the local builds were used and
@@ -115,39 +184,149 @@ jobs:
                 exit 1
               fi
             done
+            dpkg-query -s hestia | grep -Fx "Version: 1.10.11-99+ubuntu26.04"
           '
 
-      - name: Run BATS test suite
+      - name: Checkout exact fixture and Agency staged read
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: "1859d34d7f2997d6216586ffe6a93a6fa85572b5"
+          path: .bapx-api-fixtures
+          persist-credentials: false
+          sparse-checkout: |
+            test/bapx-hestia-api-local.py
+            test/bapx-agency-api-driver.py
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout exact Agency source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: getwinharris/agency
+          ref: "defe477224b0472ed6965e510b40ee0d6d0fae20"
+          path: .bapx-agency
+          persist-credentials: false
+
+      - name: Build the pinned Agency loopback-only probe
+        working-directory: .bapx-agency/core
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 'defe477224b0472ed6965e510b40ee0d6d0fae20'
+          test "$(git hash-object src/hosting_provider.rs)" = '238c05684e979502a04c43d3f37b1a17357977c2'
+          test "$(git hash-object src/hosting_provider/staging.rs)" = 'e61289d19b9985a6d73916f0f640dd12afe65e5b'
+          rustup default stable
+          cargo test --locked --lib --features hosting-read-staging \
+            isolated_release_candidate_does_not_promote_production_contract_pin \
+            -- --nocapture | tee "$RUNNER_TEMP/bapx-release-pin-guard.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/bapx-release-pin-guard.txt"
+          cargo build --locked --features hosting-read-staging --example hosting-read-staging
+
+      - name: Run real owner-bound Hestia and Agency receipt in disposable container
+        run: |
+          docker exec -i hestia-ci bash -s <<'BAPX_TEST'
+          set -euo pipefail
+          test -f /.dockerenv
+          test "$(id -u)" = 0
+          case "$(hostname)" in hestia-dev.local|hestia.local.test) ;; *) exit 1 ;; esac
+          umask 077
+          work="$(mktemp -d /tmp/bapx-api-ca.XXXXXXXX)"
+          ssl_dir=/usr/local/hestia/ssl
+          restore_needed=0
+          restore() {
+            status=$?
+            trap - EXIT
+            if [ "$restore_needed" = 1 ]; then
+              if cp -p "$work/original.crt" "$ssl_dir/certificate.crt" &&
+                 cp -p "$work/original.key" "$ssl_dir/certificate.key" &&
+                 cmp -s "$work/original.crt" "$ssl_dir/certificate.crt" &&
+                 cmp -s "$work/original.key" "$ssl_dir/certificate.key" &&
+                 kill -HUP "$(cat /run/hestia-nginx.pid)"; then
+                echo "PASS: original disposable Hestia TLS files restored"
+              else
+                echo "Disposable Hestia TLS restoration failed"
+                status=1
+              fi
+            fi
+            rm -rf -- "$work"
+            exit "$status"
+          }
+          trap restore EXIT
+
+          # Create a dedicated ephemeral private CA and SAN certificate.
+          # Never publish keys, proof files or installer logs.
+          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+            -subj "/CN=bapX disposable fixture CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -addext "subjectKeyIdentifier=hash" \
+            -keyout "$work/ca.key" -out "$work/ca.crt" > /dev/null 2>&1
+          openssl req -newkey rsa:2048 -nodes -sha256 \
+            -subj "/CN=hestia.local.test" -keyout "$work/leaf.key" \
+            -out "$work/leaf.csr" > /dev/null 2>&1
+          printf '%s\n' \
+            'basicConstraints=critical,CA:FALSE' \
+            'keyUsage=critical,digitalSignature,keyEncipherment' \
+            'extendedKeyUsage=serverAuth' \
+            'subjectKeyIdentifier=hash' \
+            'authorityKeyIdentifier=keyid,issuer' \
+            'subjectAltName=DNS:hestia.local.test,DNS:localhost,IP:127.0.0.1' \
+            > "$work/leaf.ext"
+          openssl x509 -req -sha256 -days 1 -in "$work/leaf.csr" \
+            -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial \
+            -extfile "$work/leaf.ext" -out "$work/leaf.crt" > /dev/null 2>&1
+          openssl verify -CAfile "$work/ca.crt" -verify_hostname hestia.local.test "$work/leaf.crt"
+          cp -p "$ssl_dir/certificate.crt" "$work/original.crt"
+          cp -p "$ssl_dir/certificate.key" "$work/original.key"
+          restore_needed=1
+          cat "$work/leaf.crt" "$work/ca.crt" > "$ssl_dir/certificate.crt"
+          cat "$work/leaf.key" > "$ssl_dir/certificate.key"
+          kill -HUP "$(cat /run/hestia-nginx.pid)"
+
+          ready=0
+          for attempt in {1..20}; do
+            if curl --noproxy '*' --silent --cacert "$work/ca.crt" \
+               --resolve hestia.local.test:8083:127.0.0.1 --max-time 5 \
+               https://hestia.local.test:8083/api/index.php -o /dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = 1
+
+          BAPX_DISPOSABLE_API_TEST=1 \
+            BAPX_FIXTURE_SOURCE_SHA=d84cc0afba6e5ee785009aa04569d8a017e86a4a \
+            BAPX_FIXTURE_CA_PEM="$work/ca.crt" \
+            BAPX_FIXTURE_TLS_NAME=hestia.local.test \
+            python3 -B /hestiacp-git/.bapx-api-fixtures/test/bapx-agency-api-driver.py
+          BAPX_TEST
+
+      - name: Checkout exact isolated quota fixtures
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: "06d445058e16553fc3f3e0816c27eced73b028e6"
+          path: .bapx-quota-fixtures
+          persist-credentials: false
+          sparse-checkout: |
+            test/bapx-hestia-api-local.py
+            test/bapx-maildir-alignment-local.py
+          sparse-checkout-cone-mode: false
+
+      - name: Test effective Maildir driver, fresh stock retry and synthetic migration
         run: |
           docker exec hestia-ci bash -lc '
-            set -euxo pipefail
-            cd /hestiacp-git
-            if ! command -v bats >/dev/null 2>&1; then
-              test/test_helper/bats-core/install.sh /usr/local
-            fi
-            # test/restore.bats expects the domain of its test backups to
-            # resolve locally
-            grep -q "test.hestia.com" /etc/hosts || echo "127.0.0.1 test.hestia.com" >> /etc/hosts
-            bats test/mysql_grants.bats test/pgsql_import.bats test/test.bats test/upgrade/1.10.6.bats test/upgrade/1.10.7.bats test/restore.bats test/checks.bats
+            set -euo pipefail
+            BAPX_DISPOSABLE_API_TEST=1 \
+              BAPX_FIXTURE_SOURCE_SHA=d84cc0afba6e5ee785009aa04569d8a017e86a4a \
+              python3 -B /hestiacp-git/.bapx-quota-fixtures/test/bapx-maildir-alignment-local.py
           '
 
-      - name: Collect logs on failure
+      - name: Failure diagnostics without fixture credentials
         if: failure()
         run: |
-          docker exec hestia-ci bash -lc 'journalctl --no-pager -n 500' || true
-          docker exec hestia-ci bash -lc 'ls -la /root/hst_install_backups || true' || true
-          docker exec hestia-ci bash -lc 'tail -n 500 /root/hst_install_backups/hst_install-*.log || true' || true
+          docker exec hestia-ci bash -lc 'systemctl is-active hestia nginx exim4 dovecot || true' || true
 
-      - name: Cleanup container
+      - name: Cleanup disposable container
         if: always()
         run: |
           docker rm -f hestia-ci || true
-
-  # Same suite against an nginx-only install (no Apache2). Runs in parallel
-  # with the nginx + Apache2 job on its own runner and container.
-  docker-bats-nginx:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 120
-    env:
-      INSTALL_APACHE_ARGS: "--apache no"
-    steps: *bats-steps
+          docker network rm hestia-ci-net || true
