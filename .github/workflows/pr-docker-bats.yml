@@ -1,10 +1,10 @@
 # Branch-only experiment, never merge this workflow into the production/default branch.
-name: Disposable static Git hosting fixture
+name: Disposable native PHP Git hosting fixture
 
 on:
   pull_request:
     branches:
-      - candidate/static-hosting-stable-base
+      - candidate/php-hosting-stable-base
     types:
       - opened
       - synchronize
@@ -14,8 +14,8 @@ permissions:
   contents: read
 
 jobs:
-  static-hosting:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'candidate/ci-static-native-hosting'
+  php-hosting:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'candidate/ci-php-native-hosting'
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     env:
@@ -149,14 +149,15 @@ jobs:
             test/bapx-hestia-api-local.py
           sparse-checkout-cone-mode: false
 
-      - name: Checkout reviewed static acceptance script
+      - name: Checkout reviewed PHP and static acceptance scripts
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-          path: .bapx-static-fixture
+          path: .bapx-php-fixture
           persist-credentials: false
           sparse-checkout: |
             test/bapx-hosting-static-local.py
+            test/bapx-hosting-php-local.py
           sparse-checkout-cone-mode: false
 
       - name: Checkout pinned MIT static project
@@ -167,12 +168,22 @@ jobs:
           path: .bapx-oss
           persist-credentials: false
 
+      - name: Checkout pinned MIT PHP sample
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: Azure-Samples/php-docs-hello-world
+          ref: "df425ea6ef61f981c71537ec89d1d821a2de975c"
+          path: .bapx-php-oss
+          persist-credentials: false
+
       - name: Verify exact Git source and synthetic rollback contents
         run: |
           set -euo pipefail
           test "$(git -C .bapx-oss rev-parse HEAD)" = '9e17b3746e253e04eef809c9b5c8a303cb98ca13'
-          test "$(git -C .bapx-static-fixture rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
-          python3 -B .bapx-static-fixture/test/bapx-hosting-static-local.py --source-only "$GITHUB_WORKSPACE/.bapx-oss"
+          test "$(git -C .bapx-php-fixture rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
+          test "$(git -C .bapx-php-oss rev-parse HEAD)" = 'df425ea6ef61f981c71537ec89d1d821a2de975c'
+          python3 -B .bapx-php-fixture/test/bapx-hosting-static-local.py --source-only "$GITHUB_WORKSPACE/.bapx-oss"
+          python3 -B .bapx-php-fixture/test/bapx-hosting-php-local.py --source-only "$GITHUB_WORKSPACE/.bapx-php-oss"
 
       - name: Checkout exact Agency main source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -194,14 +205,15 @@ jobs:
           target/debug/cloudroom --version
           sha256sum target/debug/cloudroom
 
-      - name: Run actual native static Git hosting acceptance
+      - name: Run actual native PHP Git hosting acceptance
         run: |
           docker exec hestia-ci bash -lc '
             set -euo pipefail
             BAPX_DISPOSABLE_HOSTING_TEST=1 \
               BAPX_DISPOSABLE_API_TEST=1 \
               BAPX_FIXTURE_SOURCE_SHA=6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0 \
-              python3 -B /hestiacp-git/.bapx-static-fixture/test/bapx-hosting-static-local.py \
+              python3 -B /hestiacp-git/.bapx-php-fixture/test/bapx-hosting-php-local.py \
+                /hestiacp-git/.bapx-php-oss \
                 /hestiacp-git/.bapx-oss \
                 /hestiacp-git/.bapx-agency/core/target/debug/cloudroom \
                 /hestiacp-git/.bapx-native-fixture-helper/test/bapx-hestia-api-local.py
