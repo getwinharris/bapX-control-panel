@@ -8,6 +8,8 @@ import re
 import secrets
 import shutil
 import ssl
+import stat
+import http.client
 import sys
 import tempfile
 import time
@@ -94,6 +96,8 @@ with os.fdopen(fd,'wb') as f:
     assert len(data)<=1024*1024
     f.write(data); f.flush(); os.fsync(f.fileno())
 """
+    modes_before = set()
+    worker_before = []
     for name, content in expected.items():
         file = staged / name
         assert file.is_file() and not file.is_symlink() and file.read_bytes() == content
@@ -102,6 +106,22 @@ with os.fdopen(fd,'wb') as f:
         static.execute("runuser", "-u", site["user"], "--", "python3", "-c", helper, str(destination), data=content)
         assert destination.resolve() == destination and destination.stat().st_uid == uid
         assert destination.read_bytes() == content
+        # os.open(0644) is filtered by inherited umask 077. Check the
+        # actual initial mode and worker access before correcting only this
+        # exact owner-owned, already-validated public static file.
+        modes_before.add(f"{stat.S_IMODE(destination.stat().st_mode):04o}")
+        worker_before.append(static.execute("runuser", "-u", "www-data", "--", "test", "-r",
+                                            str(destination), success=False).returncode == 0)
+        static.execute("runuser", "-u", site["user"], "--", "python3", "-c",
+                       "import os,stat,sys; f=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK); m=os.fstat(f); assert stat.S_ISREG(m.st_mode) and m.st_uid==os.geteuid() and m.st_nlink==1; os.fchmod(f,0o644); assert stat.S_IMODE(os.fstat(f).st_mode)==0o644; os.close(f)",
+                       str(destination))
+        assert stat.S_IMODE(destination.stat().st_mode) == 0o644
+        assert destination.stat().st_uid == uid and destination.read_bytes() == content
+        assert static.execute("runuser", "-u", "www-data", "--", "test", "-r",
+                              str(destination), success=False).returncode == 0
+    print(json.dumps({"publicAssetInitialModes": sorted(modes_before),
+                      "publicAssetsWorkerReadableBeforeCorrection": sum(worker_before),
+                      "publicAssetsWorkerReadableAfterCorrection": len(worker_before)}))
     return target
 
 
@@ -137,6 +157,58 @@ def call(static, binary, root, proof, op, site, revision, host=None, wanted=0):
     assert data["httpsVerified"] is False and "credential" not in data
     assert not re.search(r"bapx_mcp_|SECRET_ACCESS_KEY|accessKey|secretKey|/home/", result.stdout.decode())
     return data
+
+
+
+def strict_health(static, native, site, ca, expected, revision):
+    # Keep the original strict certificate, body and all-assets assertions.
+    # On failure, add safe read-only diagnostics: no credentials, bodies,
+    # response headers, config content, private paths, or raw command output.
+    try:
+        static.site_health(site, ca, expected)
+    except (RuntimeError, OSError, http.client.HTTPException):
+        target = Path("/home") / site["user"] / "web" / site["domain"] / "public_html" / ("bapx-release-" + revision)
+        config = Path("/home") / site["user"] / "conf/web" / site["domain"] / "nginx.ssl.conf"
+        result = {"strictHttpsFailure": True}
+        result["publicAssetsWorkerReadable"] = all(
+            static.execute("runuser", "-u", "www-data", "--", "test", "-r",
+                           str(target / name), success=False).returncode == 0
+            for name in expected)
+        result["sslConfigHasExactRoot"] = config.is_file() and any(
+            line.strip().split()[:1] == ["root"] and line.strip().rstrip(";").split()[-1] == str(target)
+            for line in config.read_text().splitlines())
+        result["nginxConfigTestPassed"] = static.execute("nginx", "-t", success=False).returncode == 0
+        row = static.native_row(native, READ, site["domain"], site["user"], site["domain"])
+        result["nativeReadbackExactRoot"] = row["CUSTOM_DOCROOT"].rstrip("/") == str(target)
+        try:
+            static.fetch_site(site, ca, "/index.html", expected["index.html"])
+            result["strictRetryDiagnosis"] = "index_now_passed"
+        except ssl.SSLCertVerificationError:
+            result["strictRetryDiagnosis"] = "certificate_verification_error"
+        except ssl.SSLError:
+            result["strictRetryDiagnosis"] = "tls_error"
+        except TimeoutError:
+            result["strictRetryDiagnosis"] = "timeout"
+        except OSError:
+            result["strictRetryDiagnosis"] = "socket_error"
+        except http.client.HTTPException:
+            result["strictRetryDiagnosis"] = "http_protocol_error"
+        except RuntimeError as exc:
+            message = str(exc)
+            status = re.fullmatch(r"Unexpected synthetic HTTPS status ([0-9]{3})", message)
+            if status:
+                result["strictRetryDiagnosis"] = "unexpected_http_status"
+                result["observedStatus"] = int(status.group(1))
+            elif message == "Synthetic HTTPS peer is not the issued site leaf":
+                result["strictRetryDiagnosis"] = "leaf_pin_mismatch"
+            elif message == "HTTPS body differs from selected Git artifact":
+                result["strictRetryDiagnosis"] = "content_mismatch"
+            elif message == "Native interface mapping changed before HTTPS probe":
+                result["strictRetryDiagnosis"] = "local_mapping_changed"
+            else:
+                result["strictRetryDiagnosis"] = "other_strict_probe_failure"
+        print(json.dumps(result))
+        raise
 
 
 def snapshot_sibling(static, native, site, ca):
@@ -271,7 +343,7 @@ def main(static_path, helper, core, runner, source):
             first = call(static, runner, root, proof, "deploy", a, rev_a)
             assert first["nativeWrites"] == 1
             assert call(static, runner, root, proof, "deploy", a, rev_a)["nativeWrites"] == 0
-            static.site_health(a, ca, expected_a)
+            strict_health(static, native, a, ca, expected_a, rev_a)
             sibling_before = [snapshot_sibling(static, native, site, ca) for site in (b, sibling)]
             # A/B/A with an actual write whose successful response is deliberately
             # discarded, then read back before retry. No second native mutation.
@@ -280,7 +352,7 @@ def main(static_path, helper, core, runner, source):
             changed = call(static, runner, root, proof, "deploy-lost-receipt", a, rev_b)
             assert changed["nativeWrites"] == 1 and changed["reconciled"]
             assert call(static, runner, root, proof, "deploy", a, rev_b)["nativeWrites"] == 0
-            static.site_health(a, ca, expected_b)
+            strict_health(static, native, a, ca, expected_b, rev_b)
             marker_dir = Path("/home") / a["user"] / "bapx-fixture-private-data"
             static.execute("runuser", "-u", a["user"], "--", "mkdir", "-m", "700", str(marker_dir))
             marker = marker_dir / "business.bin"
@@ -295,7 +367,7 @@ def main(static_path, helper, core, runner, source):
             assert partial["status"] == "blocked" and partial["nativeWrites"] == 1
             assert partial["reason"] == "verification_interrupted" and not partial["httpsVerified"]
             assert call(static, runner, root, proof, "deploy", a, rev_restore)["nativeWrites"] == 0
-            static.site_health(a, ca, expected_a)
+            strict_health(static, native, a, ca, expected_a, rev_restore)
             assert marker.read_bytes() == b"New synthetic private business data after B\n"
             assert [snapshot_sibling(static, native, site, ca) for site in (b, sibling)] == sibling_before
             # Revoked protected project/selection cannot trigger another write.
@@ -310,7 +382,7 @@ def main(static_path, helper, core, runner, source):
             assert not os.path.lexists(static.HESTIA / "data/access-keys" / a["read"][0])
             revoked_key = call(static, runner, root, proof, "deploy", a, rev_restore, wanted=2)
             assert revoked_key["status"] == "blocked" and revoked_key["nativeWrites"] == 0
-            static.site_health(a, ca, expected_a)
+            strict_health(static, native, a, ca, expected_a, rev_restore)
             row = static.native_row(native, "v-list-user", a["user"], a["user"])
             assert row["WEB_DOMAINS"] == "2" and row["DISK_QUOTA"] == "64"
             print(json.dumps({"typedNativeOwnerApiWrite": True, "siteScopeDenied": True, "revokedNativeReadKeyDenied": True,
