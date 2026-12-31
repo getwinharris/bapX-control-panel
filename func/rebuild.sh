@@ -264,6 +264,18 @@ rebuild_web_domain_conf() {
 	fi
 	prepare_web_domain_values
 
+	# Skip only this domain if its PHP-FPM pool is missing. The subshell keeps
+	# check_result from ending the rebuild of the user's other domains.
+	(
+		check_web_backend "$WEB_SYSTEM" "$TPL.tpl"
+		[ "$SSL" = 'yes' ] && check_web_backend "$WEB_SYSTEM" "$TPL.stpl"
+		if [ -n "$PROXY_SYSTEM" ] && [ -n "$PROXY" ]; then
+			check_web_backend "$PROXY_SYSTEM" "$PROXY.tpl"
+			[ "$SSL" = 'yes' ] && check_web_backend "$PROXY_SYSTEM" "$PROXY.stpl"
+		fi
+		exit 0
+	) || return $?
+
 	# Remove old web configuration files
 	if [ -f /etc/$WEB_SYSTEM/conf.d/$domain.conf ]; then
 		rm -f /etc/$WEB_SYSTEM/conf.d/$domain*.conf
@@ -370,6 +382,13 @@ rebuild_web_domain_conf() {
 	if [ "$SSL_FORCE" = 'yes' ] && [ "$ssl_refresh" = 'yes' ]; then
 		$BIN/v-delete-web-domain-ssl-force $user $domain no yes
 		$BIN/v-add-web-domain-ssl-force $user $domain no yes
+	fi
+
+	# Recreate the redirect files if web.conf has a redirect but they are missing
+	if [ -n "$REDIRECT" ] && [ "$ssl_refresh" = 'yes' ] \
+		&& { [ "$WEB_SYSTEM" = 'nginx' ] || [ "$PROXY_SYSTEM" = 'nginx' ]; } \
+		&& [ ! -e "$HOMEDIR/$user/conf/web/$domain/nginx.conf_redirect" ]; then
+		$BIN/v-add-web-domain-redirect "$user" "$domain" "$REDIRECT" "${REDIRECT_CODE:-301}" no
 	fi
 
 	if [ "$SSL_HSTS" = 'yes' ] && [ "$ssl_refresh" = 'yes' ]; then
@@ -525,13 +544,22 @@ rebuild_web_domain_conf() {
 		cd_user_dir "$user" "web/$domain" || exit
 		chown --no-dereference "$user:www-data" -- public_*html
 	)
+
+	# Web domain application service (subshell: app values must not leak)
+	if grep -qsF "DOMAIN='$domain' " "$USER_DATA/app.conf"; then
+		(
+			source "$HESTIA/func/app.sh"
+			sync_app_service "$user" "$domain"
+		)
+	fi
 }
 # DNS domain rebuild
 rebuild_dns_domain_conf() {
 
 	# Get domain values
 	get_domain_values 'dns'
-	domain_idn=$(idn2 --quiet "$domain")
+	# idn2 fails when the locale is not UTF-8
+	domain_idn=$(LC_ALL=C.UTF-8 idn2 --quiet "$domain")
 
 	if [ "$SLAVE" != "yes" ]; then
 		# Checking zone file
@@ -585,13 +613,13 @@ rebuild_dns_domain_conf() {
 
 	# Bind config check
 	if [ "$SUSPENDED" = 'yes' ]; then
-		rm_string=$(grep -n /etc/namedb/$domain.db $dns_conf | cut -d : -f 1)
+		rm_string=$(grep -nF "/etc/namedb/$domain.db" $dns_conf | cut -d : -f 1)
 		if [ -n "$rm_string" ]; then
 			sed -i "$rm_string d" $dns_conf
 		fi
 		suspended_dns=$((suspended_dns + 1))
 	else
-		sed -i "/dns\/$domain.db/d" $dns_conf
+		sed -i "/dns\/${domain//./[.]}[.]db/d" $dns_conf
 		if [ "$SLAVE" = "yes" ]; then
 			named="zone \"$domain_idn\" in {type slave; masters { $MASTER; }; file"
 			named="$named \"$HOMEDIR/$user/conf/dns/$domain.db\";};"
@@ -641,7 +669,8 @@ rebuild_mail_domain_conf() {
 		DKIM_SELECTOR='mail'
 	fi
 	if [[ "$domain" = *[![:ascii:]]* ]]; then
-		domain_idn=$(idn2 --quiet $domain)
+		# idn2 fails when the locale is not UTF-8
+		domain_idn=$(LC_ALL=C.UTF-8 idn2 --quiet $domain)
 	else
 		domain_idn=$domain
 	fi
@@ -753,11 +782,14 @@ rebuild_mail_domain_conf() {
 		fi
 	fi
 
-	# Rebuild domain accounts
+	# Rebuild domain accounts, also the suspended ones: unsuspending only restores
+	# the link of the domain or the password of the account
 	accs=0
 	dom_disk=0
+	# Every account overwrites $SUSPENDED
+	local domain_suspended="$SUSPENDED"
 	if [ -e "$USER_DATA/mail/$domain.conf" ]; then
-		accounts=$(search_objects "mail/$domain" 'SUSPENDED' "no" 'ACCOUNT')
+		accounts=$(search_objects "mail/$domain" 'SUSPENDED' "*" 'ACCOUNT')
 	else
 		accounts=''
 	fi
@@ -765,8 +797,10 @@ rebuild_mail_domain_conf() {
 		((++accs))
 		object=$(grep "ACCOUNT='$account'" $USER_DATA/mail/$domain.conf)
 		FWD_ONLY='no'
+		RATE_LIMIT=''
 		parse_object_kv_list "$object"
-		if [ "$SUSPENDED" = 'yes' ]; then
+		# A suspended domain is offline and keeps the passwords
+		if [ "$SUSPENDED" = 'yes' ] && [ "$domain_suspended" != 'yes' ]; then
 			MD5='SUSPENDED'
 		fi
 
@@ -816,19 +850,12 @@ rebuild_mail_domain_conf() {
 	# Set permissions and ownership
 	if [[ "$MAIL_SYSTEM" =~ exim ]]; then
 		chmod 660 $USER_DATA/mail/$domain.*
-		chmod 771 $HOMEDIR/$user/conf/mail/$domain
-		chmod 660 $HOMEDIR/$user/conf/mail/$domain/*
-		chmod 771 /etc/$MAIL_SYSTEM/domains/$domain_idn
-		chown -R $MAIL_USER:mail $HOMEDIR/$user/conf/mail/$domain
-		if [ "$IMAP_SYSTEM" = "dovecot" ]; then
-			chown -R dovecot:mail $HOMEDIR/$user/conf/mail/$domain/passwd
-		fi
-		chown $MAIL_USER:mail $HOMEDIR/$user/conf/mail/$domain/accounts
+		set_mail_domain_conf_permissions
 	fi
 
 	# Add missing SSL configuration flags to existing domains
 	# for per-domain SSL migration
-	sslcheck=$(grep "DOMAIN='$domain'" $USER_DATA/mail.conf | grep SSL)
+	sslcheck=$(grep -F "DOMAIN='$domain'" $USER_DATA/mail.conf | grep SSL)
 	if [ -z "$sslcheck" ]; then
 		sed -i "s|$domain'|$domain' SSL='no' LETSENCRYPT='no'|g" $USER_DATA/mail.conf
 	fi
@@ -843,7 +870,7 @@ rebuild_mail_domain_conf() {
 	fi
 
 	dom_disk=0
-	for account in $(search_objects "mail/$domain" 'SUSPENDED' "no" 'ACCOUNT'); do
+	for account in $(search_objects "mail/$domain" 'SUSPENDED' "*" 'ACCOUNT'); do
 		home_dir=$HOMEDIR/$user/mail/$domain/$account
 		if [ -e "$home_dir" ]; then
 			udisk=$(nice -n 19 du -shm $home_dir | cut -f 1)
@@ -979,9 +1006,9 @@ import_mysql_database() {
 	# Validates host config and writes credentials to $mycnf
 	mysql_connect "$HOST"
 	if [ -f '/usr/bin/mariadb' ]; then
-		mariadb --defaults-file="$mycnf" "$DB" < "$1" > /dev/null 2>&1
+		mariadb --defaults-file="$mycnf" --binary-mode "$DB" < "$1" > /dev/null 2>&1
 	else
-		mysql --defaults-file="$mycnf" "$DB" < "$1" > /dev/null 2>&1
+		mysql --defaults-file="$mycnf" --binary-mode "$DB" < "$1" > /dev/null 2>&1
 	fi
 
 }
@@ -1001,5 +1028,37 @@ import_pgsql_database() {
 		exit "$E_PARSING"
 	fi
 
-	psql -h $HOST -U $USER -p $PORT $DB < $1 > /dev/null 2>&1
+	# psql returns 0 on SQL errors. ON_ERROR_STOP can't be used, as our dumps start
+	# with DROP statements (pg_dump -c) that always fail on a new database.
+	LC_ALL=C psql -X -v VERBOSITY=verbose -v ECHO=errors \
+		-h "$HOST" -U "$USER" -p "$PORT" "$DB" < "$1" 2>&1 > /dev/null | check_pgsql_import_errors
+	local status=("${PIPESTATUS[@]}")
+	[ "${status[0]}" -eq 0 ] && [ "${status[1]}" -eq 0 ]
+}
+
+# Read the errors of psql (VERBOSITY=verbose, ECHO=errors) from stdin and fail on
+# any SQL error, except for:
+# - DROP statements for objects that do not exist
+# - SET of a parameter that is unknown to an older server
+check_pgsql_import_errors() {
+	awk '
+		# The severity can be translated by the server, so match on the SQLSTATE
+		/^[^ ]+ ?:  [0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]: / {
+			match($0, /:  [0-9A-Z]/)
+			state = substr($0, RSTART + 3, 5)
+			# Notices and warnings
+			if (state ~ /^0[01]/) next
+			if (code != "") failed = 1
+			code = state
+			next
+		}
+		/^STATEMENT:  / && code != "" {
+			sub(/^STATEMENT:  /, "")
+			missing = (code ~ /^(42P01|42703|42704|42883|3F000)$/)
+			cleanup = ($0 ~ /^DROP / || $0 ~ /^ALTER .* (DROP (CONSTRAINT|DEFAULT)|DETACH PARTITION) ?/)
+			if (!(missing && cleanup) && !(code == "42704" && $0 ~ /^SET /)) failed = 1
+			code = ""
+		}
+		END { exit (failed || code != "") }
+	'
 }

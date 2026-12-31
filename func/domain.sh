@@ -112,6 +112,9 @@ prepare_web_backend() {
 	# Accept first function argument as backend template otherwise fallback to $template global variable
 	local backend_template=${1:-$template}
 
+	# Never keep the listener of a previously prepared domain
+	backend_lsnr=''
+
 	pool=$(find -L /etc/php/ -name "$domain.conf" -exec dirname {} \;)
 	# Check if multiple-PHP installed
 	regex="socket-(\d+)_(\d+)"
@@ -273,8 +276,27 @@ add_web_config_ipv6_listen() {
 	sed -i -E "s/^([[:space:]]*listen[[:space:]]+)${ipv4}:([0-9]+)(.*)$/&\n\1[${ipv6}]:\2\3/" "$conf"
 }
 
+# Set WEBTPL_LOCATION to the folder of template $2 for web system $1 and fail if
+# the template needs a PHP-FPM listener while the domain has no pool. An empty
+# %backend_lsnr% is a syntax error that keeps the whole web server from starting.
+check_web_backend() {
+	WEBTPL_LOCATION="$WEBTPL/$1"
+	if [ "$1" != "$PROXY_SYSTEM" ] && [ -n "$WEB_BACKEND" ] && [ -d "$WEBTPL_LOCATION/$WEB_BACKEND" ]; then
+		if [ -f "$WEBTPL_LOCATION/$WEB_BACKEND/$2" ]; then
+			# check for backend specific template
+			WEBTPL_LOCATION="$WEBTPL/$1/$WEB_BACKEND"
+		fi
+	fi
+
+	if [ -z "$backend_lsnr" ] && grep -qs '%backend_lsnr%' "$WEBTPL_LOCATION/$2"; then
+		check_result "$E_NOTEXIST" "php-fpm pool for $domain doesn't exist"
+	fi
+}
+
 # Add web config
 add_web_config() {
+	check_web_backend "$1" "$2"
+
 	# Check if folder already exists
 	if [ ! -d "$HOMEDIR/$user/conf/web/$domain" ]; then
 		mkdir -p "$HOMEDIR/$user/conf/web/$domain/"
@@ -288,14 +310,6 @@ add_web_config() {
 	domain_idn=$domain
 	format_domain_idn
 
-	WEBTPL_LOCATION="$WEBTPL/$1"
-	if [ "$1" != "$PROXY_SYSTEM" ] && [ -n "$WEB_BACKEND" ] && [ -d "$WEBTPL_LOCATION/$WEB_BACKEND" ]; then
-		if [ -f "$WEBTPL_LOCATION/$WEB_BACKEND/$2" ]; then
-			# check for backend specific template
-			WEBTPL_LOCATION="$WEBTPL/$1/$WEB_BACKEND"
-		fi
-	fi
-
 	# Note: Removing or renaming template variables will lead to broken custom templates.
 	#   -If possible custom templates should be automatically upgraded to use the new format
 	#   -Alternatively a depreciation period with proper notifications should be considered
@@ -305,8 +319,14 @@ add_web_config() {
 
 	prepare_web_ip_values "${local_ipv6:-$IP6}"
 
+	# Local port of the web domain application (see func/app.sh). Port 9
+	# (discard) has no listener, so a template without an app returns 502.
+	app_port=$(grep -s -m1 -F "DOMAIN='$domain' " "$USER_DATA/app.conf" | grep -o " PORT='[0-9]*'" | tr -dc '0-9')
+	app_port="${app_port:-9}"
+
 	cat "${WEBTPL_LOCATION}/$2" \
 		| sed -e "s|%ip%|$tpl_ip|g" \
+			-e "s|%app_port%|$app_port|g" \
 			-e "s|%domain%|$domain|g" \
 			-e "s|%domain_idn%|$domain_idn|g" \
 			-e "s|%alias%|${aliases//,/ }|g" \
@@ -596,16 +616,17 @@ EOPHP
 # Update domain zone
 update_domain_zone() {
 	local serial_base=3000000000
-	domain_param=$(grep "DOMAIN='$domain'" $USER_DATA/dns.conf)
+	domain_param=$(grep -F "DOMAIN='$domain'" $USER_DATA/dns.conf)
 	parse_object_kv_list "$domain_param"
 	local zone_ttl="$TTL"
 	local value_for_zone
-	SOA=$(idn2 --quiet "$SOA")
+	# idn2 fails when the locale is not UTF-8
+	SOA=$(LC_ALL=C.UTF-8 idn2 --quiet "$SOA")
 	if [ -z "$SERIAL" ]; then
 		SERIAL=$serial_base
 	fi
 	if [[ "$domain" = *[![:ascii:]]* ]]; then
-		domain_idn=$(idn2 --quiet "$domain")
+		domain_idn=$(LC_ALL=C.UTF-8 idn2 --quiet "$domain")
 	else
 		domain_idn=$domain
 	fi
@@ -638,6 +659,8 @@ update_domain_zone() {
 		check_result "$E_INVALID" "invalid dns record format in $USER_DATA/dns/$domain.conf"
 	fi
 
+	# Don't overwrite the flag of the zone with the one of its last record
+	local SUSPENDED
 	while IFS= read -r -d '' RECORD && IFS= read -r -d '' TYPE \
 		&& IFS= read -r -d '' PRIORITY && IFS= read -r -d '' VALUE \
 		&& IFS= read -r -d '' SUSPENDED && IFS= read -r -d '' TIME \
@@ -646,9 +669,9 @@ update_domain_zone() {
 		# inherit zone TTL if record lacks explicit TTL value
 		[ -z "$TTL" ] && TTL="$zone_ttl"
 
-		RECORD=$(idn2 --quiet "$RECORD")
+		RECORD=$(LC_ALL=C.UTF-8 idn2 --quiet "$RECORD")
 		if [ "$TYPE" = 'CNAME' ] || [ "$TYPE" = 'MX' ]; then
-			VALUE=$(idn2 --quiet "$VALUE")
+			VALUE=$(LC_ALL=C.UTF-8 idn2 --quiet "$VALUE")
 		elif [ "$TYPE" = 'SRV' ]; then
 			# SRV value is "weight port target" (the priority is stored separately
 			# in the PRIORITY field). Only the trailing target is a host name, so
@@ -656,7 +679,7 @@ update_domain_zone() {
 			# weight/port and a "." target (service unavailable) untouched.
 			read -r srv_weight srv_port srv_target <<< "$VALUE"
 			if [ "$srv_target" != "." ]; then
-				srv_target=$(idn2 --quiet "$srv_target")
+				srv_target=$(LC_ALL=C.UTF-8 idn2 --quiet "$srv_target")
 			fi
 			VALUE="$srv_weight $srv_port $srv_target"
 		fi
@@ -1037,6 +1060,53 @@ del_mail_ssl_certificates() {
 	rm -f $HOMEDIR/$user/conf/mail/$domain/ssl/*
 }
 
+# Set owner and permissions of the exim configuration directory of a mail domain
+# ($HOMEDIR/$user/conf/mail/$domain). Only root may add files to it: the web server
+# includes the webmail configuration from this directory as root, and dovecot runs
+# the mail processes of every user with group mail. exim, dovecot and the mail
+# processes only read here.
+# Mode 751 and not 750: a dovecot configuration without "extra_groups = mail" opens
+# passwd as its owner and only passes through the directory.
+set_mail_domain_conf_permissions() {
+	local mail_user="$MAIL_USER" owner
+	local -a owners=(-user root)
+	if [ -z "$mail_user" ]; then
+		mail_user='exim'
+		if [ "$MAIL_SYSTEM" = 'exim4' ]; then
+			mail_user='Debian-exim'
+		fi
+	fi
+	# find stops with an error on a user name that doesn't exist
+	for owner in "$mail_user" dovecot; do
+		if id -u "$owner" > /dev/null 2>&1; then
+			owners+=(-o -user "$owner")
+		fi
+	done
+
+	(
+		# Work in the directory itself, so nothing here follows a link
+		cd_user_dir "$user" "conf/mail/$domain" || exit $?
+		chown root:mail . || exit 1
+		chmod 751 . || exit 1
+		# Files of any other owner were not created by Hestia and are left as
+		# they are. smtp_relay.conf is read by the smtp transport, which runs as
+		# the mail user without its supplementary groups: it must belong to the
+		# mail user, group mail alone is not enough.
+		find . -maxdepth 1 -type f \( ! -name '*.conf*' -o -name 'smtp_relay.conf' \) \
+			\( "${owners[@]}" \) \
+			-exec chown -h "$mail_user:mail" {} + -exec chmod 640 {} +
+		# The webmail configuration (*.conf*) is read by the web server only.
+		# Older versions gave custom files (*.conf_*) to the mail user on a
+		# rebuild, writable by group mail.
+		find . -maxdepth 1 -type f -name '*.conf*' ! -name 'smtp_relay.conf' \
+			\( "${owners[@]}" \) \
+			-exec chown -h root {} + -exec chmod go-w {} +
+		if [ "$IMAP_SYSTEM" = 'dovecot' ] && [ -f ./passwd ] && [ ! -L ./passwd ]; then
+			chown -h dovecot:mail ./passwd
+		fi
+	)
+}
+
 # Add webmail config
 add_webmail_config() {
 	mkdir -p "$HOMEDIR/$user/conf/mail/$domain"
@@ -1067,7 +1137,7 @@ add_webmail_config() {
 	# the first IPv6 address available to the user
 	webmail_ipv6="$local_ipv6"
 	if [ -z "$webmail_ipv6" ]; then
-		if [ -n "$(grep "DOMAIN='$domain'" "$USER_DATA/web.conf" 2> /dev/null)" ]; then
+		if [ -n "$(grep -F "DOMAIN='$domain'" "$USER_DATA/web.conf" 2> /dev/null)" ]; then
 			webmail_ipv6=$(get_object_value 'web' 'DOMAIN' "$domain" '$IP6')
 		elif declare -F get_user_ip6s > /dev/null; then
 			webmail_ipv6=$(get_user_ip6s | head -n1)
@@ -1210,7 +1280,7 @@ is_domain_new() {
 
 # Get domain variables
 get_domain_values() {
-	parse_object_kv_list $(grep "DOMAIN='$domain'" $USER_DATA/$1.conf)
+	parse_object_kv_list $(grep -F "DOMAIN='$domain'" $USER_DATA/$1.conf)
 }
 
 #----------------------------------------------------------#
@@ -1336,7 +1406,7 @@ process_http2_directive() {
 
 			sed -i -E "/$http2_listen/ s/\shttp2//" "$1"
 		else
-			listen_ssl="$(grep -E "listen.*\s\bssl\b(?:\s)*.*;" "$1")"
+			listen_ssl="$(grep -E "listen.*\s\bssl\b\s*.*;" "$1")"
 			listen_http2="$(grep -E "$http2_listen" "$1")"
 
 			if [ -n "$listen_ssl" ] && [ -z "$listen_http2" ]; then
@@ -1521,7 +1591,7 @@ write_http3_config() {
 
 # Value of SSL_HTTP3 of a domain in web.conf or mail.conf
 get_http3_value() {
-	grep "^DOMAIN='$3' " "$HESTIA/data/users/$2/$1.conf" 2> /dev/null \
+	grep -F "DOMAIN='$3' " "$HESTIA/data/users/$2/$1.conf" 2> /dev/null \
 		| grep -o "SSL_HTTP3='[a-z]*'" | cut -d \' -f 2
 }
 
@@ -1567,4 +1637,43 @@ open_http3_firewall_port() {
 	is_nginx_http3_supported || return 0
 	read -r address port < <(get_nginx_ssl_listen "$4") || return 0
 	add_http3_firewall_rule "$port"
+}
+
+# List the mailboxes with an MD5 password hash.
+# Usage: list_md5_mail_accounts [USER DOMAIN...], all mailboxes without arguments
+# Reads the mail configuration, as /etc/exim4/domains/*/passwd does not have the
+# hash of suspended accounts. Passwords imported from another panel can have an
+# MD5 hash ($1$) labeled as {SHA512-CRYPT}
+list_md5_mail_accounts() {
+	[ "$#" -gt 0 ] || set -- '*' '*'
+	local user="$1" domain
+	shift
+	for domain in "$@"; do
+		grep -HsE " MD5='(\{MD5(-CRYPT)?\}|(\{[^}']*\})?\\\$1\\\$)" "$HESTIA"/data/users/$user/mail/$domain.conf
+	done | sed -nE "s|^.*/mail/([^/]+)\.conf:ACCOUNT='([^'<>&[:cntrl:]]+)'.*|\2@\1|p"
+}
+
+# Warn about mailboxes with an MD5 password hash. For the restored domains of a user,
+# the administrator also gets a notification in the panel
+# Usage: warn_md5_mail_accounts [USER DOMAIN...]
+warn_md5_mail_accounts() {
+	local accounts notice more
+	local text="Change these passwords. Dovecot 2.4 (Debian 13 and Ubuntu 26.04) refuses them by default, so these mailboxes may not be able to log in there."
+	local url="https://hestiacp.com/docs/server-administration/email.html#mailboxes-with-an-old-md5-password"
+
+	accounts=$(list_md5_mail_accounts "$@")
+	[ -n "$accounts" ] || return 0
+
+	echo "[ ! ] Warning: these mailboxes have a weak MD5 password hash:"
+	sed 's/^/      - /' <<< "$accounts"
+	echo "      $text"
+	echo "      More info: $url"
+
+	[ -n "$1" ] || return 0
+	# Notifications are limited to 4000 characters
+	notice=$(head -n 20 <<< "$accounts")
+	more=$(($(wc -l <<< "$accounts") - 20))
+	[ "$more" -le 0 ] || notice+=$'\n'"and $more more"
+	"$BIN/v-add-user-notification" "$ROOT_USER" "Mailboxes with a weak password" "<p>These mailboxes have a weak MD5 password hash:</p><p><code>${notice//$'\n'/<br>}</code></p><p>$text</p><p><a href=\"$url\" target=\"_blank\">More info</a></p>" > /dev/null 2>&1
+	return 0
 }

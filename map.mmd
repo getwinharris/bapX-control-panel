@@ -2,9 +2,9 @@
 flowchart TD
   api["web/api/index.php · access-key dispatch"] --> key["bin/v-check-access-key"]
   key --> profile["func/main.sh · check_access_key_cmd"]
-  profile --> options["534 commands declare options · locate USER"]
-  api -->|"owner check then sudo"| cli["bin/v-* · 544 tracked commands"]
+  profile --> options["553 commands declare options · locate USER"]
+  api -->|"owner check then sudo"| cli["bin/v-* · 563 tracked commands"]
   cli --> helpers["func/ · shared Hestia helpers"]
-  docs["docs/docs/reference/cli.md"] -.->|"531 matching names"| cli
-  tests["11 Bats sources"] -.->|"text references only"| cli
+  docs["docs/docs/reference/cli.md"] -.->|"529 matching names"| cli
+  tests["15 Bats sources"] -.->|"text references only"| cli
   catalog["docs/project-index.json · offline inventory"] -.-> cli
