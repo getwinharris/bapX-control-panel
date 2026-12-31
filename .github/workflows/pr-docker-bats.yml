@@ -165,7 +165,7 @@ jobs:
       - name: Checkout exactly reviewed isolated write fixtures
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: "c0fc3a671f794fa4f96829789cac243e4d7314ba"
+          ref: "c0500c657d2d56dc111a032a3d4d01ae7b43f292"
           path: .bapx-write-fixture
           persist-credentials: false
           sparse-checkout: |
@@ -199,9 +199,9 @@ jobs:
           test "$(git hash-object src/hosting_provider.rs)" = '238c05684e979502a04c43d3f37b1a17357977c2'
           test "$(git hash-object src/hosting_provider/staging_write.rs)" = '4bca31b48ab12b09c89367c683a85390284835e1'
 
-          test "$(git -C "$GITHUB_WORKSPACE/.bapx-write-fixture" rev-parse HEAD)" = 'c0fc3a671f794fa4f96829789cac243e4d7314ba'
+          test "$(git -C "$GITHUB_WORKSPACE/.bapx-write-fixture" rev-parse HEAD)" = 'c0500c657d2d56dc111a032a3d4d01ae7b43f292'
           test "$(git hash-object "$GITHUB_WORKSPACE/.bapx-write-fixture/test/bapx-hosting-static-local.py")" = 'd3cf63bc4d1fd3f59337bf8f59a862b28a3b9b8c'
-          test "$(git hash-object "$GITHUB_WORKSPACE/.bapx-write-fixture/test/bapx-hosting-native-write-local.py")" = 'c21402c3c8092ec78324626be17293f878170a49'
+          test "$(git hash-object "$GITHUB_WORKSPACE/.bapx-write-fixture/test/bapx-hosting-native-write-local.py")" = '8deae75afd7d2971a626b9386020a0fda8beb793'
           test "$(git -C "$GITHUB_WORKSPACE/.bapx-oss" rev-parse HEAD)" = '9e17b3746e253e04eef809c9b5c8a303cb98ca13'
           python3 -B -m py_compile "$GITHUB_WORKSPACE/.bapx-write-fixture/test/bapx-hosting-native-write-local.py"
           python3 -B "$GITHUB_WORKSPACE/.bapx-write-fixture/test/bapx-hosting-static-local.py" --source-only "$GITHUB_WORKSPACE/.bapx-oss"
