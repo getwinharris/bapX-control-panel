@@ -51,9 +51,9 @@ def verify_fixture_runtime():
     )
     pin = os.environ.get("BAPX_FIXTURE_SOURCE_SHA", "")
     require(re.fullmatch(r"[0-9a-f]{40}", pin), "An exact Hestia source SHA is required")
-    require(run("git", "-C", str(SOURCE), "rev-parse", "HEAD").stdout.strip() == pin,
+    require(run("git", "-c", f"safe.directory={SOURCE}", "-C", str(SOURCE), "rev-parse", "HEAD").stdout.strip() == pin,
             "Source checkout does not match the requested pin")
-    run("git", "-C", str(SOURCE), "diff", "--quiet", "HEAD", "--")
+    run("git", "-c", f"safe.directory={SOURCE}", "-C", str(SOURCE), "diff", "--quiet", "HEAD", "--")
     package = run("dpkg-query", "-s", "hestia").stdout
     require("Status: install ok installed" in package and "-99+" in package,
             "Hestia must be installed from the local CI package")
