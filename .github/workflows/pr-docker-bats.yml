@@ -1,5 +1,5 @@
 # Branch-only experiment, never merge this workflow into the production/default branch.
-name: Disposable official signed Hestia 1.10.11 plus quota overlay
+name: Disposable signed Hestia edge and isolated Node proof
 
 on:
   pull_request:
@@ -14,13 +14,12 @@ permissions:
   contents: read
 
 jobs:
-  official-native-acceptance:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'candidate/ci-hestia-1.10.11-official-apt'
+  official-node-edge:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'qa/hestia-official-node-edge'
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     env:
       INSTALL_APACHE_ARGS: "--apache no"
-      CARGO_BUILD_JOBS: "2"
 
     steps:
       - name: Checkout exact upstream 1.10.11 plus one Maildir driver line
@@ -79,19 +78,20 @@ jobs:
       - name: Checkout exact official stock acceptance guard
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: "5db79816a8b08daa71bd7a4322558a82e025b430"
           path: .bapx-apt-fixture
           persist-credentials: false
           sparse-checkout: |
             test/bapx-official-apt.py
             test/bapx-official-apt-lock.json
-            test/bapx-official-apt-fixtures.py
           sparse-checkout-cone-mode: false
 
       - name: Verify official publisher signature and all four stock package archives
         run: |
           set -euo pipefail
-          test "$(git -C .bapx-apt-fixture rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
+          test "$(git -C .bapx-apt-fixture rev-parse HEAD)" = '5db79816a8b08daa71bd7a4322558a82e025b430'
+          test "$(git hash-object .bapx-apt-fixture/test/bapx-official-apt.py)" = 'aaa0da4473a6df411df529636f49d5ae53bb536d'
+          test "$(git hash-object .bapx-apt-fixture/test/bapx-official-apt-lock.json)" = '3d5a3fc5937ea124337b839371c1b125434eb76d'
           python3 -B .bapx-apt-fixture/test/bapx-official-apt.py fetch "$RUNNER_TEMP/bapx-official-stock" "$GITHUB_WORKSPACE"
 
       - name: Build exact disposable CI container (not Hestia source packages)
@@ -116,6 +116,8 @@ jobs:
 
       - name: Start CI container
         run: |
+          sudo install -d -o 0 -g 0 -m 0700 "$RUNNER_TEMP/bapx-node-edge-data"
+          sudo install -d -o 0 -g 33 -m 0750 "$RUNNER_TEMP/bapx-node-edge-data/sockets"
           docker run -d \
             --name hestia-ci \
             --hostname hestia-dev.local \
@@ -133,6 +135,7 @@ jobs:
             -e LANG=en_US.UTF-8 \
             -e LC_ALL=en_US.UTF-8 \
             -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+            --mount "type=bind,src=$RUNNER_TEMP/bapx-node-edge-data/sockets,dst=/opt/bapx-node-fixture,readonly" \
             -v "${GITHUB_WORKSPACE}:/hestiacp-git" \
             -w /hestiacp-git \
             hestia-ci:${{ github.sha }}
@@ -210,28 +213,6 @@ jobs:
           dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' | LC_ALL=C sort
           BAPX_TEST
 
-      - name: Checkout exact fixture and Agency staged read
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: "1859d34d7f2997d6216586ffe6a93a6fa85572b5"
-          path: .bapx-api-fixtures
-          persist-credentials: false
-          sparse-checkout: |
-            test/bapx-hestia-api-local.py
-            test/bapx-agency-api-driver.py
-          sparse-checkout-cone-mode: false
-
-      - name: Checkout exact isolated quota fixtures
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: "06d445058e16553fc3f3e0816c27eced73b028e6"
-          path: .bapx-quota-fixtures
-          persist-credentials: false
-          sparse-checkout: |
-            test/bapx-hestia-api-local.py
-            test/bapx-maildir-alignment-local.py
-          sparse-checkout-cone-mode: false
-
       - name: Checkout exact fixture helper
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -242,218 +223,165 @@ jobs:
             test/bapx-hestia-api-local.py
           sparse-checkout-cone-mode: false
 
-      - name: Checkout reviewed PHP and static acceptance scripts
+      - name: Checkout reviewed native fixture definitions
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: "8b0541633ce29397d82e98d584b927a04508c1ae"
-          path: .bapx-php-fixture
+          ref: "73c748bf8d0f60091b380a3807642a89c585913a"
+          path: .bapx-write-fixture
           persist-credentials: false
           sparse-checkout: |
             test/bapx-hosting-static-local.py
-            test/bapx-hosting-php-local.py
           sparse-checkout-cone-mode: false
 
-      - name: Checkout pinned MIT static project
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: StartBootstrap/startbootstrap-bare
-          ref: "9e17b3746e253e04eef809c9b5c8a303cb98ca13"
-          path: .bapx-oss
-          persist-credentials: false
-
-      - name: Checkout pinned MIT PHP sample
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: Azure-Samples/php-docs-hello-world
-          ref: "df425ea6ef61f981c71537ec89d1d821a2de975c"
-          path: .bapx-php-oss
-          persist-credentials: false
-
-      - name: Verify exact Git source and synthetic rollback contents
+      - name: Apply only reviewed official-stock provenance gate to unchanged helpers
         run: |
           set -euo pipefail
-          test "$(git -C .bapx-oss rev-parse HEAD)" = '9e17b3746e253e04eef809c9b5c8a303cb98ca13'
-          test "$(git -C .bapx-php-fixture rev-parse HEAD)" = '8b0541633ce29397d82e98d584b927a04508c1ae'
-          test "$(git -C .bapx-php-oss rev-parse HEAD)" = 'df425ea6ef61f981c71537ec89d1d821a2de975c'
-          printf '%s\n' \
-            'd3bf89bd3510953b546fb6016d01e8e4c8a18feaceeee9f9efa26d0381839f78  .bapx-php-fixture/test/bapx-hosting-static-local.py' \
-            '539084ec70aba2015d398f80c140c9fb5997fba08dbaa6b72e2322745b25c19f  .bapx-php-fixture/test/bapx-hosting-php-local.py' | sha256sum -c -
-          python3 -B .bapx-php-fixture/test/bapx-hosting-static-local.py --source-only "$GITHUB_WORKSPACE/.bapx-oss"
-          python3 -B .bapx-php-fixture/test/bapx-hosting-php-local.py --source-only "$GITHUB_WORKSPACE/.bapx-php-oss"
+          python3 -B - <<'PY'
+          import hashlib
+          from pathlib import Path
 
-      - name: Apply provenance-only substitutions to exact fixture helper hashes
-        run: |
-          python3 -B .bapx-apt-fixture/test/bapx-official-apt-fixtures.py "$GITHUB_WORKSPACE"
+          root = Path.cwd()
+          def adapt(path, expected, old, new):
+              data = path.read_bytes()
+              assert hashlib.sha256(data).hexdigest() == expected
+              assert data.count(old) == 1
+              result = data.replace(old, new)
+              assert result.replace(new, old) == data
+              compile(result, path.name, "exec")
+              path.write_bytes(result)
+              digest = hashlib.sha256(result).hexdigest()
+              print(f"Provenance-only fixture delta: {path.name} {expected} -> {digest}")
+              return digest
 
-      - name: Checkout exact Agency source
+          api_hash = "0cc7138bcb69852f5c0cefa3c9172992a431efa1f31f0bbef61b6f8e51ab2cde"
+          old = (b'    package = run("dpkg-query", "-s", "hestia").stdout\n'
+                 b'    require("Status: install ok installed" in package and "-99+" in package,\n'
+                 b'            "Hestia must be installed from the local CI package")')
+          new = (b'    run("python3", "-B", str(SOURCE / ".bapx-apt-fixture/test/bapx-official-apt.py"),\n'
+                 b'        "runtime", "/tmp/bapx-official-stock", str(SOURCE))')
+          new_api = adapt(root / ".bapx-native-fixture-helper/test/bapx-hestia-api-local.py", api_hash, old, new)
+          assert new_api == "a8a670cb512fb24bcabb59f931e73a816719608cdfe790ac926fc04bee646827"
+          new_static = adapt(root / ".bapx-write-fixture/test/bapx-hosting-static-local.py",
+                             "d3bf89bd3510953b546fb6016d01e8e4c8a18feaceeee9f9efa26d0381839f78",
+                             api_hash.encode(), new_api.encode())
+          assert new_static == "7003d5962e05fb4fba9f9409868ecf4f3fb76b7f96c6a97baa191c133a358a84"
+          PY
+
+      - name: Checkout and verify immutable official Public Suffix List source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: getwinharris/agency
-          ref: "defe477224b0472ed6965e510b40ee0d6d0fae20"
-          path: .bapx-agency
+          repository: publicsuffix/list
+          ref: "fb7b2f6c14cfb03225337305b59adbc9a0fadc1e"
+          path: .bapx-psl
           persist-credentials: false
+          sparse-checkout: public_suffix_list.dat
+          sparse-checkout-cone-mode: false
 
-      - name: Build the pinned Agency loopback-only probe
-        working-directory: .bapx-agency/core
+      - name: Verify pinned official PSL data before the offline fixture
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 'defe477224b0472ed6965e510b40ee0d6d0fae20'
-          test "$(git hash-object src/hosting_provider.rs)" = '238c05684e979502a04c43d3f37b1a17357977c2'
-          test "$(git hash-object src/hosting_provider/staging.rs)" = 'e61289d19b9985a6d73916f0f640dd12afe65e5b'
-          rustup default stable
-          cargo test --locked --lib --features hosting-read-staging \
-            isolated_release_candidate_does_not_promote_production_contract_pin \
-            -- --nocapture | tee "$RUNNER_TEMP/bapx-release-pin-guard.txt"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/bapx-release-pin-guard.txt"
-          cargo build --locked --features hosting-read-staging --example hosting-read-staging
+          test "$(git -C .bapx-psl rev-parse HEAD)" = 'fb7b2f6c14cfb03225337305b59adbc9a0fadc1e'
+          test "$(git hash-object .bapx-psl/public_suffix_list.dat)" = 'd50b4e50ad21ad14f07a3ee2b89569ec8b507c4b'
+          test -s .bapx-psl/public_suffix_list.dat
+          sha256sum .bapx-psl/public_suffix_list.dat
 
-      - name: Run real owner-bound Hestia and Agency receipt in disposable container
+      - name: Checkout exact Node A and B genuine MIT sample
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: Azure-Samples/nodejs-docs-hello-world
+          ref: "d639e085433a8660aecf191c3662ad9280fb70f7"
+          path: .bapx-node-a
+          persist-credentials: false
+
+      - name: Checkout second exact upstream Node revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: Azure-Samples/nodejs-docs-hello-world
+          ref: "b2a2c856ffd3f0cec07caaadf3bb286da8a45f27"
+          path: .bapx-node-b
+          persist-credentials: false
+
+      - name: Checkout exact reviewed disposable Node fixture
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .bapx-node-fixture
+          persist-credentials: false
+          sparse-checkout: |
+            test/bapx-node-edge-local.py
+            test/bapx-node-panel.py
+            test/bapx-node-relay.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Verify Node sample identity and pre-pull immutable official runtime
+        run: |
+          set -euo pipefail
+          test "$(git -C .bapx-node-fixture rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
+          test "$(git -C .bapx-node-a rev-parse HEAD)" = 'd639e085433a8660aecf191c3662ad9280fb70f7'
+          test "$(git -C .bapx-node-b rev-parse HEAD)" = 'b2a2c856ffd3f0cec07caaadf3bb286da8a45f27'
+          test "$(git -C .bapx-node-a rev-parse HEAD:index.js)" = '7e2d3f3fde0ad1ae18249d9174257fbbd975512c'
+          test "$(git -C .bapx-node-b rev-parse HEAD:index.js)" = 'a734b03a5b713da84ae9d4e605d0c076e4d3fdb7'
+          for src in .bapx-node-a .bapx-node-b; do
+            test "$(git -C "$src" rev-parse HEAD:LICENSE)" = '4b1ad51b2f0efc36f38aa3349a9f30fbd9217547'
+            test "$(git -C "$src" rev-parse HEAD:package.json)" = '20a6152b3a103df16cea94e19031cad8024c4899'
+          done
+          # Official Docker Hub library/node linux/amd64 manifest and independently
+          # verified config digest, not an unpinned tag or npm install.
+          docker pull --platform linux/amd64 docker.io/library/node@sha256:d45d78e7929b46875bbd4e29bea672d5bc48186c6c3588306521c815e78352d6
+          test "$(docker image inspect --format '{{.Id}}' docker.io/library/node@sha256:d45d78e7929b46875bbd4e29bea672d5bc48186c6c3588306521c815e78352d6)" = 'sha256:2f35c3d18013b7d65e31c40f0602e4c0a65a18efc65c16e2b98497f13f4da921'
+          python3 -B -c 'import pathlib; [compile(x.read_bytes(),str(x),"exec") for x in pathlib.Path(".bapx-node-fixture/test").glob("*.py")]'
+
+      - name: Preseed immutable PSL and block disposable panel network egress
         run: |
           docker exec -i hestia-ci bash -s <<'BAPX_TEST'
           set -euo pipefail
           test -f /.dockerenv
           test "$(id -u)" = 0
           case "$(hostname)" in hestia-dev.local|hestia.local.test) ;; *) exit 1 ;; esac
-          umask 077
-          work="$(mktemp -d /tmp/bapx-api-ca.XXXXXXXX)"
-          ssl_dir=/usr/local/hestia/ssl
-          restore_needed=0
-          restore() {
-            status=$?
-            trap - EXIT
-            if [ "$restore_needed" = 1 ]; then
-              if cp -p "$work/original.crt" "$ssl_dir/certificate.crt" &&
-                 cp -p "$work/original.key" "$ssl_dir/certificate.key" &&
-                 cmp -s "$work/original.crt" "$ssl_dir/certificate.crt" &&
-                 cmp -s "$work/original.key" "$ssl_dir/certificate.key" &&
-                 kill -HUP "$(cat /run/hestia-nginx.pid)"; then
-                echo "PASS: original disposable Hestia TLS files restored"
-              else
-                echo "Disposable Hestia TLS restoration failed"
-                status=1
-              fi
-            fi
-            rm -rf -- "$work"
-            exit "$status"
-          }
-          trap restore EXIT
-
-          # Create a dedicated ephemeral private CA and SAN certificate.
-          # Never publish keys, proof files or installer logs.
-          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
-            -subj "/CN=bapX disposable fixture CA" \
-            -addext "basicConstraints=critical,CA:TRUE" \
-            -addext "keyUsage=critical,keyCertSign,cRLSign" \
-            -addext "subjectKeyIdentifier=hash" \
-            -keyout "$work/ca.key" -out "$work/ca.crt" > /dev/null 2>&1
-          openssl req -newkey rsa:2048 -nodes -sha256 \
-            -subj "/CN=hestia.local.test" -keyout "$work/leaf.key" \
-            -out "$work/leaf.csr" > /dev/null 2>&1
-          printf '%s\n' \
-            'basicConstraints=critical,CA:FALSE' \
-            'keyUsage=critical,digitalSignature,keyEncipherment' \
-            'extendedKeyUsage=serverAuth' \
-            'subjectKeyIdentifier=hash' \
-            'authorityKeyIdentifier=keyid,issuer' \
-            'subjectAltName=DNS:hestia.local.test,DNS:localhost,IP:127.0.0.1' \
-            > "$work/leaf.ext"
-          openssl x509 -req -sha256 -days 1 -in "$work/leaf.csr" \
-            -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial \
-            -extfile "$work/leaf.ext" -out "$work/leaf.crt" > /dev/null 2>&1
-          openssl verify -CAfile "$work/ca.crt" -verify_hostname hestia.local.test "$work/leaf.crt"
-          cp -p "$ssl_dir/certificate.crt" "$work/original.crt"
-          cp -p "$ssl_dir/certificate.key" "$work/original.key"
-          restore_needed=1
-          cat "$work/leaf.crt" "$work/ca.crt" > "$ssl_dir/certificate.crt"
-          cat "$work/leaf.key" > "$ssl_dir/certificate.key"
-          kill -HUP "$(cat /run/hestia-nginx.pid)"
-
-          ready=0
-          for attempt in {1..20}; do
-            if curl --noproxy '*' --silent --cacert "$work/ca.crt" \
-               --resolve hestia.local.test:8083:127.0.0.1 --max-time 5 \
-               https://hestia.local.test:8083/api/index.php -o /dev/null; then
-              ready=1
-              break
-            fi
-            sleep 1
+          psl=/usr/local/hestia/data/extensions/public_suffix_list.dat
+          pinned_psl=/hestiacp-git/.bapx-psl/public_suffix_list.dat
+          test -s "$pinned_psl"
+          test ! -L "$psl"
+          install -D -m 0644 "$pinned_psl" "$psl"
+          chmod 750 /usr/local/hestia/data/extensions
+          cmp -s "$pinned_psl" "$psl"
+          test -z "$(find "$psl" -mtime +7 -print)"
+          for firewall in iptables ip6tables; do
+            "$firewall" -N BAPX_NATIVE_FIXTURE_EGRESS
+            "$firewall" -A BAPX_NATIVE_FIXTURE_EGRESS -p udp --dport 53 -j REJECT
+            "$firewall" -A BAPX_NATIVE_FIXTURE_EGRESS -p tcp --dport 53 -j REJECT
+            "$firewall" -A BAPX_NATIVE_FIXTURE_EGRESS -m addrtype --dst-type LOCAL -j ACCEPT
+            "$firewall" -A BAPX_NATIVE_FIXTURE_EGRESS -j REJECT
+            "$firewall" -I OUTPUT 1 -j BAPX_NATIVE_FIXTURE_EGRESS
+            "$firewall" -C OUTPUT -j BAPX_NATIVE_FIXTURE_EGRESS
           done
-          test "$ready" = 1
-
-          BAPX_DISPOSABLE_API_TEST=1 \
-            BAPX_FIXTURE_SOURCE_SHA=d84cc0afba6e5ee785009aa04569d8a017e86a4a \
-            BAPX_FIXTURE_CA_PEM="$work/ca.crt" \
-            BAPX_FIXTURE_TLS_NAME=hestia.local.test \
-            python3 -B /hestiacp-git/.bapx-api-fixtures/test/bapx-agency-api-driver.py
+          echo "PASS exact official PSL, IPv4/IPv6 nonlocal panel egress blocked"
           BAPX_TEST
 
-      - name: Test effective Maildir driver, fresh stock retry and synthetic migration
-        run: |
-          docker exec hestia-ci bash -lc '
-            set -euo pipefail
-            BAPX_DISPOSABLE_API_TEST=1 \
-              BAPX_FIXTURE_SOURCE_SHA=d84cc0afba6e5ee785009aa04569d8a017e86a4a \
-              python3 -B /hestiacp-git/.bapx-quota-fixtures/test/bapx-maildir-alignment-local.py
-          '
-
-      - name: Checkout exact Agency main source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: getwinharris/agency
-          ref: "323676572aeaec51ead919eaf0e8f8709cb554b8"
-          path: .bapx-agency-main
-          persist-credentials: false
-
-      - name: Build Agency's existing Core publication primitive
-        working-directory: .bapx-agency-main/core
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/.bapx-agency-main/core/target
+      - name: Actual strict HTTPS Node A B A with per-app network and private persistence
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = '323676572aeaec51ead919eaf0e8f8709cb554b8'
-          rustup default stable
-          cargo build --locked
-          target/debug/cloudroom --version
-          sha256sum target/debug/cloudroom
+          sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_OS="$RUNNER_OS" BAPX_DISPOSABLE_NODE_EDGE=1 \
+            python3 -B .bapx-node-fixture/test/bapx-node-edge-local.py \
+            "$RUNNER_TEMP/bapx-node-edge-data" "$GITHUB_WORKSPACE/.bapx-node-a" "$GITHUB_WORKSPACE/.bapx-node-b" \
+            "$GITHUB_WORKSPACE/.bapx-node-fixture/test/bapx-node-relay.mjs"
 
-      - name: Run actual native Smart Pro Max Git static acceptance
-        run: |
-          docker exec hestia-ci bash -lc '
-            set -euo pipefail
-            BAPX_DISPOSABLE_HOSTING_TEST=1 \
-              BAPX_DISPOSABLE_API_TEST=1 \
-              BAPX_FIXTURE_SOURCE_SHA=d84cc0afba6e5ee785009aa04569d8a017e86a4a \
-              python3 -B /hestiacp-git/.bapx-php-fixture/test/bapx-hosting-static-local.py \
-                /hestiacp-git/.bapx-oss \
-                /hestiacp-git/.bapx-agency-main/core/target/debug/cloudroom \
-                /hestiacp-git/.bapx-native-fixture-helper/test/bapx-hestia-api-local.py
-          '
-
-      - name: Run actual native PHP Git hosting acceptance
-        run: |
-          docker exec hestia-ci bash -lc '
-            set -euo pipefail
-            BAPX_DISPOSABLE_HOSTING_TEST=1 \
-              BAPX_DISPOSABLE_API_TEST=1 \
-              BAPX_FIXTURE_SOURCE_SHA=d84cc0afba6e5ee785009aa04569d8a017e86a4a \
-              python3 -B /hestiacp-git/.bapx-php-fixture/test/bapx-hosting-php-local.py \
-                /hestiacp-git/.bapx-php-oss \
-                /hestiacp-git/.bapx-oss \
-                /hestiacp-git/.bapx-agency-main/core/target/debug/cloudroom \
-                /hestiacp-git/.bapx-native-fixture-helper/test/bapx-hestia-api-local.py
-          '
-
-      - name: Reverify publisher packages, runtime and overlay after all fixtures
+      - name: Reverify official stock and exact overlay after fixture
         run: |
           docker exec hestia-ci bash -lc 'BAPX_DISPOSABLE_API_TEST=1 python3 -B /hestiacp-git/.bapx-apt-fixture/test/bapx-official-apt.py runtime /tmp/bapx-official-stock /hestiacp-git'
 
-      - name: Failure diagnostics without fixture credentials
-        if: failure()
-        run: |
-          docker exec hestia-ci bash -lc 'systemctl is-active hestia nginx exim4 dovecot || true' || true
-
-      - name: Cleanup disposable container
+      - name: Cleanup only disposable fixture containers and network
         if: always()
         run: |
+          set -euo pipefail
+          while read -r name; do
+            case "$name" in bapx-node-edge-*-relay) docker rm -f "$name" ;; esac
+          done < <(docker ps -a --filter name=bapx-node-edge- --format '{{.Names}}')
+          while read -r name; do
+            case "$name" in bapx-node-edge-*-app) docker rm -f "$name" ;; esac
+          done < <(docker ps -a --filter name=bapx-node-edge- --format '{{.Names}}')
           docker rm -f hestia-ci || true
           docker network rm hestia-ci-net || true
+          test -z "$(docker ps -a --filter name=bapx-node-edge- --format '{{.Names}}')"
+          test ! -L "$RUNNER_TEMP/bapx-node-edge-data"
+          sudo rm -rf -- "$RUNNER_TEMP/bapx-node-edge-data"
