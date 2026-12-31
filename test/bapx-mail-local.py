@@ -18,7 +18,11 @@ LOOPBACK = "127.0.0.1"
 
 
 def run(*argv, successful=True):
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    except (subprocess.TimeoutExpired, OSError) as error:
+        # TimeoutExpired includes the entire argv (including passwords).
+        raise RuntimeError(f"{Path(argv[0]).name} failed ({type(error).__name__})") from None
     # Never print command arguments or output: mailbox passwords are arguments
     # of the panel CLI, and error messages can include input.
     if successful and result.returncode:
