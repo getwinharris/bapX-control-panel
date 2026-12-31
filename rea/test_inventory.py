@@ -1,6 +1,7 @@
 """Regression tests for the offline inventory's tracked-file boundary."""
 from pathlib import Path
 import shutil
+import os
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,24 @@ class InventoryBoundaryTests(unittest.TestCase):
         path.unlink()
         path.write_text("# options: USER DOMAIN\n")
         self.assertNotEqual(self.run_inventory("index").returncode, 0)
+
+    def test_rejects_hardlinked_tracked_source(self):
+        outside = self.base / "outside-source"
+        outside.write_text("# options: EXTERNAL_MARKER\n")
+        path = self.root / "bin/v-fixture"
+        path.unlink()
+        os.link(outside, path)
+        result = self.run_inventory("index")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("EXTERNAL_MARKER", result.stdout)
+
+    def test_generate_does_not_overwrite_hardlinked_output(self):
+        outside = self.base / "outside-output"
+        outside.write_text("DO NOT OVERWRITE")
+        os.link(outside, self.root / "map.mmd")
+        result = self.run_inventory("generate")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(outside.read_text(), "DO NOT OVERWRITE")
 
     def test_rejects_symlinked_source_parent(self):
         outside = self.base / "outside-dir"

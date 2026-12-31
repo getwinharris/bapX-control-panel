@@ -59,3 +59,6 @@ lerna-debug.log*
 
 # npm lock file
 package-lock.json
+
+# Offline generated inventory; CI checks byte-for-byte against inventory.py
+/docs/project-index.json
