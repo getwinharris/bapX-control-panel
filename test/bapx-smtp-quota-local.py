@@ -28,13 +28,18 @@ HESTIA = native.HESTIA
 LOOPBACK = native.LOOPBACK
 
 
-def pin_context(path):
+def pin_context(path, ca=None):
     pem = path.read_text()
     match = re.search(r"-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----", pem)
     require(match is not None, "Missing disposable TLS certificate")
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    if ca is not None:
+        context = ssl.create_default_context(cafile=str(ca))
+        require(context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED,
+                "Synthetic HTTPS requires strict private CA/hostname verification")
+    else:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
     return context, ssl.PEM_cert_to_DER_cert(match.group())
 
 
@@ -42,7 +47,34 @@ def pin(sock, expected):
     require(sock.getpeercert(binary_form=True) == expected, "Local TLS certificate mismatch")
 
 
-def site_health(domain, address, cert, path, marker):
+def interface_addresses(interfaces):
+    return {(str(ipaddress.ip_address(item["local"])), interface["ifname"])
+            for interface in interfaces for item in interface.get("addr_info", [])
+            if "local" in item}
+
+
+def local_site_address(advertised, records, interfaces):
+    # Hestia's web-domain IP is its advertised NAT address, not necessarily
+    # the bind address. The indexed system-IP record's key is the local IP.
+    public = ipaddress.ip_address(advertised)
+    current = interface_addresses(interfaces)
+    matches = []
+    for registered, value in records.items():
+        address = ipaddress.ip_address(registered)
+        nat = value.get("NAT")
+        if address == public or (nat not in (None, "", "no") and ipaddress.ip_address(nat) == public):
+            candidate = (str(address), value["INTERFACE"])
+            if candidate in current:
+                matches.append(candidate)
+    require(len(matches) == 1,
+            "No unique registered Hestia NAT/bind address on its current local interface")
+    return matches[0]
+
+
+def site_health(domain, address, interface, cert, path, marker):
+    require((address, interface) in interface_addresses(
+        json.loads(run("ip", "-j", "address", "show").stdout)),
+        "Synthetic HTTPS bind address is no longer local")
     context, expected = cert
     conn = http.client.HTTPSConnection(domain, 443, context=context, timeout=5)
     try:
@@ -89,7 +121,7 @@ class HealthMonitor:
         require(self.samples >= 3 and not self.failures,
                 f"Unrelated HTTPS continuity failed: {len(self.failures)} failed samples")
         self.probe()
-        print(f"PASS: unrelated synthetic HTTPS continuously sampled ({self.samples} successful probes)")
+        print(f"PASS: unrelated strict-CA HTTPS continuously sampled ({self.samples} successful probes)")
 
 
 def route(address):
@@ -205,16 +237,32 @@ def main():
             require(cli("v-list-dns-domain", web_user, site, "json", success=False).returncode == 3,
                     "Synthetic site unexpectedly has a DNS zone")
             row = json.loads(cli("v-list-web-domain", web_user, site, "json").stdout)[site]
-            address = row["IP"]
-            parsed = ipaddress.ip_address(address)
+            registered = json.loads(cli("v-list-sys-ips", "json").stdout)
             local = json.loads(run("ip", "-j", "address", "show").stdout)
-            require(any(item.get("local") == str(parsed)
-                        for interface in local for item in interface.get("addr_info", [])),
-                    "Health endpoint is not a local interface address")
+            address, interface = local_site_address(row["IP"], registered, local)
+            print("Verified unique Hestia registered bind/NAT mapping to current local interface")
             crt, key = directory / f"{site}.crt", directory / f"{site}.key"
+            ca, ca_key = directory / f"{site}.ca", directory / "fixture-ca.key"
+            csr, extensions = directory / "leaf.csr", directory / "leaf.ext"
             run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                "-sha256", "-days", "1", "-subj", f"/CN={site}",
-                "-addext", f"subjectAltName=DNS:{site}", "-out", str(crt), "-keyout", str(key))
+                "-sha256", "-days", "1", "-subj", "/CN=bapX synthetic site CA",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                "-addext", "subjectKeyIdentifier=hash",
+                "-out", str(ca), "-keyout", str(ca_key))
+            run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-sha256",
+                "-subj", f"/CN={site}", "-keyout", str(key), "-out", str(csr))
+            extensions.write_text(
+                "basicConstraints=critical,CA:FALSE\n"
+                "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                "extendedKeyUsage=serverAuth\n"
+                "subjectKeyIdentifier=hash\n"
+                "authorityKeyIdentifier=keyid,issuer\n"
+                f"subjectAltName=DNS:{site}\n")
+            run("openssl", "x509", "-req", "-sha256", "-days", "1",
+                "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key),
+                "-CAcreateserial", "-extfile", str(extensions), "-out", str(crt))
+            run("openssl", "verify", "-CAfile", str(ca), "-verify_hostname", site, str(crt))
             cli("v-add-web-domain-ssl", web_user, site, str(directory), "same", "yes")
             path = f"/bapx-health-{tag}.txt"
             marker = f"bapX disposable independent HTTPS {tag}\n".encode()
@@ -222,8 +270,8 @@ def main():
             require(root.is_dir() and not (root / path[1:]).exists(), "Fixture file collision")
             (root / path[1:]).write_bytes(marker)
             (root / path[1:]).chmod(0o644)
-            cert = pin_context(crt)
-            monitor = HealthMonitor(lambda: site_health(site, address, cert, path, marker))
+            cert = pin_context(crt, ca)
+            monitor = HealthMonitor(lambda: site_health(site, address, interface, cert, path, marker))
             monitor.start()
 
             cli("v-add-user", mail_user, "BapxFixture-" + secrets.token_hex(16),
