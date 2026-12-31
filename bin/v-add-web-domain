@@ -8,7 +8,8 @@
 # This function adds virtual host to a server. In cases when ip is
 # undefined in the script, "default" template will be used. The alias of
 # `www.domain.tld` type will be automatically assigned to the domain unless
-# "none" is transmitted as argument. If ip have associated dns name, this
+# "none" is transmitted as argument or the package of the user allows 0 web
+# aliases. If ip have associated dns name, this
 # domain will also get the alias domain-tpl.$ipname. An alias with the ip
 # name is useful during the site testing while dns isn't moved to server yet.
 # The domain gets the first IPv6 address available to the user unless IPV6
@@ -35,6 +36,8 @@ source /etc/hestiacp/hestia.conf
 source $HESTIA/func/main.sh
 # shellcheck source=/usr/local/hestia/func/domain.sh
 source $HESTIA/func/domain.sh
+# shellcheck source=/usr/local/hestia/func/app.sh
+source $HESTIA/func/app.sh
 # shellcheck source=/usr/local/hestia/func/ip.sh
 source $HESTIA/func/ip.sh
 # shellcheck source=/usr/local/hestia/func/syshealth.sh
@@ -118,6 +121,12 @@ check_hestia_demo_mode
 
 # Reading user values
 source_conf "$USER_DATA/user.conf"
+
+# The default templates of the user can't be the one of web domain applications
+is_app_template_change_valid "$user" "$domain" "$WEB_TEMPLATE" 'web'
+if [ -n "$PROXY_SYSTEM" ]; then
+	is_app_template_change_valid "$user" "$domain" "$PROXY_TEMPLATE" 'proxy'
+fi
 
 [[ -e "$HOMEDIR/$user/web/$domain" ]] && check_result "$E_EXISTS" "Web domain folder for $domain should not exist"
 
@@ -211,7 +220,8 @@ if [ -n "$WEB_BACKEND" ]; then
 fi
 
 # Preparing domain aliases
-if [ "$aliases" = 'none' ]; then
+# The default aliases are skipped when the package doesn't allow any alias
+if [ "$aliases" = 'none' ] || [ "$WEB_ALIASES" = '0' ]; then
 	ALIAS=''
 else
 	ALIAS="www.$domain"

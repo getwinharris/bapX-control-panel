@@ -86,7 +86,7 @@ if (empty($v_letsencrypt)) {
 
 $v_ssl_key_algo = strtolower($data[$v_domain]["SSL_KEY_ALGO"] ?? "");
 if (empty($v_ssl_key_algo) || !in_array($v_ssl_key_algo, ["ecdsa-256", "ecdsa-384", "rsa"], true)) {
-	$v_ssl_key_algo = $v_ssl == "yes" ? "rsa" : "ecdsa-256";
+	$v_ssl_key_algo = $v_ssl == "yes" ? "rsa" : "ecdsa-384";
 }
 
 $v_ssl_home = $data[$v_domain]["SSL_HOME"] ?? "";
@@ -189,9 +189,18 @@ $v_ip_public =
 			: $ips[$v_ip]["NAT"])
 		: $v_ip;
 
+// The "app" template is managed by web domain apps (/edit/app/): only list it
+// when the domain already uses it
+function hide_app_template($list, $current) {
+	if (!is_array($list) || $current === "app") {
+		return $list;
+	}
+	return array_values(array_filter($list, fn($tpl) => $tpl !== "app"));
+}
+
 // List web templates
 exec(HESTIA_CMD . "v-list-web-templates json", $output, $return_var);
-$templates = json_decode(implode("", $output), true);
+$templates = hide_app_template(json_decode(implode("", $output), true), $v_template);
 unset($output);
 
 // List backend templates
@@ -204,7 +213,10 @@ if (!empty($_SESSION["WEB_BACKEND"])) {
 // List proxy templates
 if (!empty($_SESSION["PROXY_SYSTEM"])) {
 	exec(HESTIA_CMD . "v-list-web-templates-proxy json", $output, $return_var);
-	$proxy_templates = json_decode(implode("", $output), true);
+	$proxy_templates = hide_app_template(
+		json_decode(implode("", $output), true),
+		$v_proxy_template,
+	);
 	unset($output);
 }
 
@@ -222,7 +234,9 @@ if (!empty($_POST["save"]) && $read_only !== true) {
 	// Check token
 	verify_csrf($_POST);
 
-	$v_ssl_key_algo_post = "ecdsa-256";
+	// Default for new Let's Encrypt certificates. Domains that already have one
+	// keep their current key algorithm unless the user picks another one
+	$v_ssl_key_algo_post = $v_letsencrypt == "yes" ? $v_ssl_key_algo : "ecdsa-384";
 	if (!empty($_POST["v_ssl_key_algo"])) {
 		$v_ssl_key_algo_candidate = strtolower(trim($_POST["v_ssl_key_algo"]));
 		if (in_array($v_ssl_key_algo_candidate, ["ecdsa-256", "ecdsa-384", "rsa"], true)) {
