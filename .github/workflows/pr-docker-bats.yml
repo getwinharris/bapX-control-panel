@@ -1,27 +1,33 @@
-name: BATS testsuite
+# Branch-only experiment, never merge this workflow into the production/default branch.
+name: Disposable native PHP Git hosting fixture
 
 on:
   pull_request:
+    branches:
+      - candidate/php-hosting-stable-base
     types:
       - opened
       - synchronize
       - reopened
-      - ready_for_review
 
 permissions:
   contents: read
 
 jobs:
-  docker-bats-nginx-apache:
+  php-hosting:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'candidate/ci-php-native-hosting'
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     env:
-      INSTALL_APACHE_ARGS: "--apache yes"
+      INSTALL_APACHE_ARGS: "--apache no"
+      CARGO_BUILD_JOBS: "2"
 
-    steps: &bats-steps
-      - name: Checkout
-        uses: actions/checkout@v7
+    steps:
+      - name: Checkout exact stable Hestia source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: "6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0"
+          persist-credentials: false
           submodules: recursive
 
       - name: Build CI container
@@ -102,19 +108,22 @@ jobs:
       - name: Install Hestia from local debs
         run: |
           docker exec hestia-ci bash -lc '
-            set -euxo pipefail
+            set -euo pipefail
             cd /hestiacp-git
             bash install/hst-install-ubuntu.sh \
               --hostname hestia.local.test \
-              --email admin@example.com \
+              --email ci@example.invalid \
               --username admin \
-              --password Password123 \
+              --password "BapxDisposable-$(openssl rand -hex 16)" \
               --interactive no \
               --force \
               --with-debs /tmp/hestiacp-src/debs \
               ${{ env.INSTALL_APACHE_ARGS }} \
               --clamav no \
-              --spamassassin no
+              --spamassassin no > /tmp/bapx-fixture-install.log 2>&1 || {
+                echo "Disposable installer failed (potentially credential-bearing output suppressed)"
+                exit 1
+              }
 
             # The installer silently falls back to apt.hestiacp.com when a
             # local deb is missing, so assert the local builds were used and
@@ -130,50 +139,93 @@ jobs:
             done
           '
 
-      - name: Run BATS test suite
+      - name: Checkout exact fixture helper
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: "d8467879d486070d8adc5831b72c69f7b71cdb6e"
+          path: .bapx-native-fixture-helper
+          persist-credentials: false
+          sparse-checkout: |
+            test/bapx-hestia-api-local.py
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout reviewed PHP and static acceptance scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .bapx-php-fixture
+          persist-credentials: false
+          sparse-checkout: |
+            test/bapx-hosting-static-local.py
+            test/bapx-hosting-php-local.py
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout pinned MIT static project
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: StartBootstrap/startbootstrap-bare
+          ref: "9e17b3746e253e04eef809c9b5c8a303cb98ca13"
+          path: .bapx-oss
+          persist-credentials: false
+
+      - name: Checkout pinned MIT PHP sample
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: Azure-Samples/php-docs-hello-world
+          ref: "df425ea6ef61f981c71537ec89d1d821a2de975c"
+          path: .bapx-php-oss
+          persist-credentials: false
+
+      - name: Verify exact Git source and synthetic rollback contents
+        run: |
+          set -euo pipefail
+          test "$(git -C .bapx-oss rev-parse HEAD)" = '9e17b3746e253e04eef809c9b5c8a303cb98ca13'
+          test "$(git -C .bapx-php-fixture rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
+          test "$(git -C .bapx-php-oss rev-parse HEAD)" = 'df425ea6ef61f981c71537ec89d1d821a2de975c'
+          python3 -B .bapx-php-fixture/test/bapx-hosting-static-local.py --source-only "$GITHUB_WORKSPACE/.bapx-oss"
+          python3 -B .bapx-php-fixture/test/bapx-hosting-php-local.py --source-only "$GITHUB_WORKSPACE/.bapx-php-oss"
+
+      - name: Checkout exact Agency main source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: getwinharris/agency
+          ref: "2ea64882e0579c388c248396c3e33ee9f5310cbc"
+          path: .bapx-agency
+          persist-credentials: false
+
+      - name: Build Agency's existing Core publication primitive
+        working-directory: .bapx-agency/core
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/.bapx-agency/core/target
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '2ea64882e0579c388c248396c3e33ee9f5310cbc'
+          rustup default stable
+          cargo build --locked
+          target/debug/cloudroom --version
+          sha256sum target/debug/cloudroom
+
+      - name: Run actual native PHP Git hosting acceptance
         run: |
           docker exec hestia-ci bash -lc '
-            set -euxo pipefail
-            cd /hestiacp-git
-            if ! command -v bats >/dev/null 2>&1; then
-              test/test_helper/bats-core/install.sh /usr/local
-            fi
-            # test/restore.bats expects the domain of its test backups to
-            # resolve locally
-            grep -q "test.hestia.com" /etc/hosts || echo "127.0.0.1 test.hestia.com" >> /etc/hosts
-            bats test/mysql_grants.bats test/test.bats test/ipv6.bats test/upgrade/1.10.6.bats test/upgrade/1.10.7.bats test/restore.bats
+            set -euo pipefail
+            BAPX_DISPOSABLE_HOSTING_TEST=1 \
+              BAPX_DISPOSABLE_API_TEST=1 \
+              BAPX_FIXTURE_SOURCE_SHA=6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0 \
+              python3 -B /hestiacp-git/.bapx-php-fixture/test/bapx-hosting-php-local.py \
+                /hestiacp-git/.bapx-php-oss \
+                /hestiacp-git/.bapx-oss \
+                /hestiacp-git/.bapx-agency/core/target/debug/cloudroom \
+                /hestiacp-git/.bapx-native-fixture-helper/test/bapx-hestia-api-local.py
           '
 
-      - name: Collect logs on failure
+      - name: Failure diagnostics without fixture credentials
         if: failure()
         run: |
-          docker exec hestia-ci bash -lc 'journalctl --no-pager -n 500' || true
-          docker exec hestia-ci bash -lc 'ls -la /root/hst_install_backups || true' || true
-          docker exec hestia-ci bash -lc 'tail -n 500 /root/hst_install_backups/hst_install-*.log || true' || true
-          echo "--- apache2/nginx/php-fpm unit logs (full run, not just the last 500 journal lines) ---"
-          docker exec hestia-ci bash -lc 'journalctl --no-pager -u apache2 -u nginx -u "php*-fpm*"' || true
-          echo "--- apache2/nginx service status ---"
-          docker exec hestia-ci bash -lc 'systemctl status apache2 nginx --no-pager -l' || true
-          echo "--- apachectl / nginx config test ---"
-          docker exec hestia-ci bash -lc 'apachectl configtest; nginx -t' || true
-          echo "--- per-domain apache/nginx error logs ---"
-          docker exec hestia-ci bash -lc 'tail -n 200 /var/log/apache2/domains/*.error.log /var/log/apache2/error.log 2>/dev/null' || true
-          echo "--- registered IPs (primary_ipv6 auto-registration included) ---"
-          docker exec hestia-ci bash -lc 'grep -r "" /usr/local/hestia/data/ips/ 2>/dev/null' || true
-          echo "--- generated vhost configs for any web domain ---"
-          docker exec hestia-ci bash -lc 'find /home -path "*/conf/web/*/apache2.conf" -o -path "*/conf/web/*/nginx.conf" | xargs -r -I{} sh -c "echo ===={}====; cat {}"' || true
+          docker exec hestia-ci bash -lc 'systemctl is-active hestia nginx || true' || true
 
-      - name: Cleanup container
+      - name: Cleanup disposable container
         if: always()
         run: |
           docker rm -f hestia-ci || true
           docker network rm hestia-ci-net || true
-
-  # Same suite against an nginx-only install (no Apache2). Runs in parallel
-  # with the nginx + Apache2 job on its own runner and container.
-  docker-bats-nginx:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 120
-    env:
-      INSTALL_APACHE_ARGS: "--apache no"
-    steps: *bats-steps
