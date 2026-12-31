@@ -144,7 +144,15 @@ jobs:
       - name: Verify local package set and deny any APT fallback in disposable container
         run: |
           set -euo pipefail
-          docker cp "$RUNNER_TEMP/bapx-official-stock" hestia-ci:/tmp/bapx-official-stock
+          source_dir="$RUNNER_TEMP/bapx-official-stock"
+          test -d "$source_dir" && test ! -L "$source_dir"
+          test -z "$(find "$source_dir" -mindepth 1 -maxdepth 1 ! -type f -print -quit)"
+          test "$(find "$source_dir" -mindepth 1 -maxdepth 1 -type f | wc -l)" = 7
+          docker exec hestia-ci test ! -e /tmp/bapx-official-stock
+          # /tmp is an active tmpfs in this container. Stream into the live mount,
+          # not the underlying container layer that docker cp can write beneath it.
+          tar -C "$RUNNER_TEMP" -cf - bapx-official-stock |
+            docker exec -i hestia-ci tar --no-same-owner --no-same-permissions -xf - -C /tmp
           docker exec -i hestia-ci bash -s <<'BAPX_TEST'
           set -euo pipefail
           test -f /.dockerenv
@@ -152,7 +160,11 @@ jobs:
           test "$(hostname)" = hestia-dev.local
           test "$(dpkg --print-architecture)" = amd64
           test "$(lsb_release -cs)" = resolute
-          chmod 0700 /tmp/bapx-official-stock
+          transferred=/tmp/bapx-official-stock
+          test -d "$transferred" && test ! -L "$transferred"
+          test -z "$(find "$transferred" -mindepth 1 -maxdepth 1 ! -type f -print -quit)"
+          test "$(find "$transferred" -mindepth 1 -maxdepth 1 -type f | wc -l)" = 7
+          chmod 0700 "$transferred"
           cd /hestiacp-git
           python3 -B .bapx-apt-fixture/test/bapx-official-apt.py verify /tmp/bapx-official-stock /hestiacp-git
           # Explicitly block APT selection of these four packages from any origin.
