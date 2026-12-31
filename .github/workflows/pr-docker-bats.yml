@@ -1,5 +1,5 @@
 # Branch-only experiment, never merge this workflow into the production/default branch.
-name: Disposable 1.10.11 native static tier and PHP acceptance
+name: Disposable 1.10.11 native owner-bound typed write acceptance
 
 on:
   pull_request:
@@ -14,8 +14,8 @@ permissions:
   contents: read
 
 jobs:
-  native-site-tiers:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'candidate/ci-hestia-1.10.11-tier-php'
+  native-owner-write:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'qa/hestia-native-write-proof'
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     env:
@@ -162,15 +162,15 @@ jobs:
             test/bapx-hestia-api-local.py
           sparse-checkout-cone-mode: false
 
-      - name: Checkout reviewed PHP and static acceptance scripts
+      - name: Checkout exactly reviewed isolated write fixtures
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: .bapx-php-fixture
+          ref: "c0fc3a671f794fa4f96829789cac243e4d7314ba"
+          path: .bapx-write-fixture
           persist-credentials: false
           sparse-checkout: |
             test/bapx-hosting-static-local.py
-            test/bapx-hosting-php-local.py
+            test/bapx-hosting-native-write-local.py
           sparse-checkout-cone-mode: false
 
       - name: Checkout pinned MIT static project
@@ -181,72 +181,157 @@ jobs:
           path: .bapx-oss
           persist-credentials: false
 
-      - name: Checkout pinned MIT PHP sample
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: Azure-Samples/php-docs-hello-world
-          ref: "df425ea6ef61f981c71537ec89d1d821a2de975c"
-          path: .bapx-php-oss
-          persist-credentials: false
-
-      - name: Verify exact Git source and synthetic rollback contents
-        run: |
-          set -euo pipefail
-          test "$(git -C .bapx-oss rev-parse HEAD)" = '9e17b3746e253e04eef809c9b5c8a303cb98ca13'
-          test "$(git -C .bapx-php-fixture rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
-          test "$(git -C .bapx-php-oss rev-parse HEAD)" = 'df425ea6ef61f981c71537ec89d1d821a2de975c'
-          printf '%s\n' \
-            'd3bf89bd3510953b546fb6016d01e8e4c8a18feaceeee9f9efa26d0381839f78  .bapx-php-fixture/test/bapx-hosting-static-local.py' \
-            '539084ec70aba2015d398f80c140c9fb5997fba08dbaa6b72e2322745b25c19f  .bapx-php-fixture/test/bapx-hosting-php-local.py' | sha256sum -c -
-          python3 -B .bapx-php-fixture/test/bapx-hosting-static-local.py --source-only "$GITHUB_WORKSPACE/.bapx-oss"
-          python3 -B .bapx-php-fixture/test/bapx-hosting-php-local.py --source-only "$GITHUB_WORKSPACE/.bapx-php-oss"
-
-      - name: Checkout exact Agency main source
+      - name: Checkout exact reviewed Agency branch-only source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: getwinharris/agency
-          ref: "323676572aeaec51ead919eaf0e8f8709cb554b8"
+          ref: "fc1694c779f9bf72f3773a8442be3a78f321f748"
           path: .bapx-agency
           persist-credentials: false
 
-      - name: Build Agency's existing Core publication primitive
+      - name: Verify and compile exact fixture sources, provider pin nonpromotion
         working-directory: .bapx-agency/core
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/.bapx-agency/core/target
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = '323676572aeaec51ead919eaf0e8f8709cb554b8'
+          test "$(git rev-parse HEAD)" = 'fc1694c779f9bf72f3773a8442be3a78f321f748'
+          test "$(git hash-object src/hosting_provider.rs)" = '238c05684e979502a04c43d3f37b1a17357977c2'
+          test "$(git hash-object src/hosting_provider/staging_write.rs)" = '4bca31b48ab12b09c89367c683a85390284835e1'
+
+          test "$(git -C "$GITHUB_WORKSPACE/.bapx-write-fixture" rev-parse HEAD)" = 'c0fc3a671f794fa4f96829789cac243e4d7314ba'
+          test "$(git hash-object "$GITHUB_WORKSPACE/.bapx-write-fixture/test/bapx-hosting-static-local.py")" = 'd3cf63bc4d1fd3f59337bf8f59a862b28a3b9b8c'
+          test "$(git hash-object "$GITHUB_WORKSPACE/.bapx-write-fixture/test/bapx-hosting-native-write-local.py")" = 'c21402c3c8092ec78324626be17293f878170a49'
+          test "$(git -C "$GITHUB_WORKSPACE/.bapx-oss" rev-parse HEAD)" = '9e17b3746e253e04eef809c9b5c8a303cb98ca13'
+          python3 -B -m py_compile "$GITHUB_WORKSPACE/.bapx-write-fixture/test/bapx-hosting-native-write-local.py"
+          python3 -B "$GITHUB_WORKSPACE/.bapx-write-fixture/test/bapx-hosting-static-local.py" --source-only "$GITHUB_WORKSPACE/.bapx-oss"
           rustup default stable
+          cargo test --locked --lib --features hosting-read-staging \
+            isolated_release_candidate_does_not_promote_production_contract_pin \
+            -- --nocapture | tee "$RUNNER_TEMP/bapx-release-pin-guard.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/bapx-release-pin-guard.txt"
+          cargo build --locked --features hosting-read-staging --example hosting-write-staging
           cargo build --locked
           target/debug/cloudroom --version
-          sha256sum target/debug/cloudroom
+          sha256sum target/debug/cloudroom target/debug/examples/hosting-write-staging
 
-      - name: Run actual native Smart Pro Max Git static acceptance
+      - name: Run exact typed owner-bound native writes and strict HTTPS in disposable container
         run: |
-          docker exec hestia-ci bash -lc '
-            set -euo pipefail
-            BAPX_DISPOSABLE_HOSTING_TEST=1 \
-              BAPX_DISPOSABLE_API_TEST=1 \
-              BAPX_FIXTURE_SOURCE_SHA=d84cc0afba6e5ee785009aa04569d8a017e86a4a \
-              python3 -B /hestiacp-git/.bapx-php-fixture/test/bapx-hosting-static-local.py \
-                /hestiacp-git/.bapx-oss \
-                /hestiacp-git/.bapx-agency/core/target/debug/cloudroom \
-                /hestiacp-git/.bapx-native-fixture-helper/test/bapx-hestia-api-local.py
-          '
+          docker exec -i hestia-ci bash -s <<'BAPX_TEST'
+          set -euo pipefail
+          test -f /.dockerenv
+          test "$(id -u)" = 0
+          case "$(hostname)" in hestia-dev.local|hestia.local.test) ;; *) exit 1 ;; esac
+          umask 077
+          # Fail before any native API call if the pinned installer did not
+          # provide a fresh local PSL. Avoid a runtime publicsuffix.org fetch.
+          psl=/usr/local/hestia/data/extensions/public_suffix_list.dat
+          if ! test -s "$psl"; then
+            test -s /usr/share/publicsuffix/public_suffix_list.dat
+            dpkg-query -W publicsuffix
+            install -D -m 0644 /usr/share/publicsuffix/public_suffix_list.dat "$psl"
+            chmod 750 /usr/local/hestia/data/extensions
+          fi
+          test -s "$psl"
+          test -z "$(find "$psl" -mtime +7 -print)"
+          sha256sum "$psl"
+          # All package/Git/Cargo assets have been retrieved. Block DNS
+          # (including Docker's embedded resolver) and all nonlocal traffic
+          # in this disposable container before any fixture key/API use.
+          for firewall in iptables ip6tables; do
+            "$firewall" -N BAPX_NATIVE_FIXTURE_EGRESS
+            "$firewall" -A BAPX_NATIVE_FIXTURE_EGRESS -p udp --dport 53 -j REJECT
+            "$firewall" -A BAPX_NATIVE_FIXTURE_EGRESS -p tcp --dport 53 -j REJECT
+            "$firewall" -A BAPX_NATIVE_FIXTURE_EGRESS -m addrtype --dst-type LOCAL -j ACCEPT
+            "$firewall" -A BAPX_NATIVE_FIXTURE_EGRESS -j REJECT
+            "$firewall" -I OUTPUT 1 -j BAPX_NATIVE_FIXTURE_EGRESS
+            "$firewall" -C OUTPUT -j BAPX_NATIVE_FIXTURE_EGRESS
+          done
+          echo "PASS: IPv4/IPv6 nonlocal and DNS egress blocked before native API fixture"
+          work="$(mktemp -d /tmp/bapx-api-ca.XXXXXXXX)"
+          ssl_dir=/usr/local/hestia/ssl
+          restore_needed=0
+          restore() {
+            status=$?
+            trap - EXIT
+            if [ "$restore_needed" = 1 ]; then
+              if cp -p "$work/original.crt" "$ssl_dir/certificate.crt" &&
+                 cp -p "$work/original.key" "$ssl_dir/certificate.key" &&
+                 cmp -s "$work/original.crt" "$ssl_dir/certificate.crt" &&
+                 cmp -s "$work/original.key" "$ssl_dir/certificate.key" &&
+                 kill -HUP "$(cat /run/hestia-nginx.pid)"; then
+                echo "PASS: original disposable Hestia TLS files restored"
+              else
+                echo "Disposable Hestia TLS restoration failed"
+                status=1
+              fi
+            fi
+            rm -rf -- "$work"
+            exit "$status"
+          }
+          trap restore EXIT
 
-      - name: Run actual native PHP Git hosting acceptance
-        run: |
-          docker exec hestia-ci bash -lc '
-            set -euo pipefail
+          # Create a dedicated ephemeral private CA and SAN certificate.
+          # Never publish keys, proof files or installer logs.
+          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+            -subj "/CN=bapX disposable fixture CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -addext "subjectKeyIdentifier=hash" \
+            -keyout "$work/ca.key" -out "$work/ca.crt" > /dev/null 2>&1
+          openssl req -newkey rsa:2048 -nodes -sha256 \
+            -subj "/CN=hestia.local.test" -keyout "$work/leaf.key" \
+            -out "$work/leaf.csr" > /dev/null 2>&1
+          printf '%s\n' \
+            'basicConstraints=critical,CA:FALSE' \
+            'keyUsage=critical,digitalSignature,keyEncipherment' \
+            'extendedKeyUsage=serverAuth' \
+            'subjectKeyIdentifier=hash' \
+            'authorityKeyIdentifier=keyid,issuer' \
+            'subjectAltName=DNS:hestia.local.test,DNS:localhost,IP:127.0.0.1' \
+            > "$work/leaf.ext"
+          openssl x509 -req -sha256 -days 1 -in "$work/leaf.csr" \
+            -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial \
+            -extfile "$work/leaf.ext" -out "$work/leaf.crt" > /dev/null 2>&1
+          openssl verify -CAfile "$work/ca.crt" -verify_hostname hestia.local.test "$work/leaf.crt"
+          cp -p "$ssl_dir/certificate.crt" "$work/original.crt"
+          cp -p "$ssl_dir/certificate.key" "$work/original.key"
+          restore_needed=1
+          cat "$work/leaf.crt" "$work/ca.crt" > "$ssl_dir/certificate.crt"
+          cat "$work/leaf.key" > "$ssl_dir/certificate.key"
+          kill -HUP "$(cat /run/hestia-nginx.pid)"
+
+          ready=0
+          for attempt in {1..20}; do
+            if curl --noproxy '*' --silent --cacert "$work/ca.crt" \
+               --resolve hestia.local.test:8083:127.0.0.1 --max-time 5 \
+               https://hestia.local.test:8083/api/index.php -o /dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = 1
+
+          BAPX_DISPOSABLE_API_TEST=1 \
             BAPX_DISPOSABLE_HOSTING_TEST=1 \
-              BAPX_DISPOSABLE_API_TEST=1 \
-              BAPX_FIXTURE_SOURCE_SHA=d84cc0afba6e5ee785009aa04569d8a017e86a4a \
-              python3 -B /hestiacp-git/.bapx-php-fixture/test/bapx-hosting-php-local.py \
-                /hestiacp-git/.bapx-php-oss \
-                /hestiacp-git/.bapx-oss \
-                /hestiacp-git/.bapx-agency/core/target/debug/cloudroom \
-                /hestiacp-git/.bapx-native-fixture-helper/test/bapx-hestia-api-local.py
-          '
+            BAPX_DISPOSABLE_HOSTING_WRITE_TEST=1 \
+            BAPX_FIXTURE_SOURCE_SHA=d84cc0afba6e5ee785009aa04569d8a017e86a4a \
+            BAPX_AGENCY_WRITE_SHA=fc1694c779f9bf72f3773a8442be3a78f321f748 \
+            BAPX_FIXTURE_CA_PEM="$work/ca.crt" \
+            BAPX_FIXTURE_TLS_NAME=hestia.local.test \
+            python3 -B /hestiacp-git/.bapx-write-fixture/test/bapx-hosting-native-write-local.py \
+              /hestiacp-git/.bapx-write-fixture/test/bapx-hosting-static-local.py \
+              /hestiacp-git/.bapx-native-fixture-helper/test/bapx-hestia-api-local.py \
+              /hestiacp-git/.bapx-agency/core/target/debug/cloudroom \
+              /hestiacp-git/.bapx-agency/core/target/debug/examples/hosting-write-staging \
+              /hestiacp-git/.bapx-oss
+          for firewall in iptables ip6tables; do
+            "$firewall" -C OUTPUT -j BAPX_NATIVE_FIXTURE_EGRESS
+            "$firewall" -C BAPX_NATIVE_FIXTURE_EGRESS -j REJECT
+          done
+          echo "PASS: nonlocal egress block remained in force"
+          BAPX_TEST
 
       - name: Failure diagnostics without fixture credentials
         if: failure()
