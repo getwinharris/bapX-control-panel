@@ -1,27 +1,33 @@
-name: BATS testsuite
+# Branch-only experiment, never merge this workflow into the production/default branch.
+name: Disposable owner-scope API fixture
 
 on:
   pull_request:
+    branches:
+      - candidate/api-fixture-stable-base
     types:
       - opened
       - synchronize
       - reopened
-      - ready_for_review
 
 permissions:
   contents: read
 
 jobs:
-  docker-bats-nginx-apache:
+  owner-scope:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'candidate/ci-owner-bound-api-acceptance'
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     env:
-      INSTALL_APACHE_ARGS: "--apache yes"
+      INSTALL_APACHE_ARGS: "--apache no"
+      CARGO_BUILD_JOBS: "2"
 
-    steps: &bats-steps
-      - name: Checkout
-        uses: actions/checkout@v7
+    steps:
+      - name: Checkout exact stable Hestia source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: "6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0"
+          persist-credentials: false
           submodules: recursive
 
       - name: Build CI container
@@ -102,19 +108,22 @@ jobs:
       - name: Install Hestia from local debs
         run: |
           docker exec hestia-ci bash -lc '
-            set -euxo pipefail
+            set -euo pipefail
             cd /hestiacp-git
             bash install/hst-install-ubuntu.sh \
               --hostname hestia.local.test \
-              --email admin@example.com \
+              --email ci@example.invalid \
               --username admin \
-              --password Password123 \
+              --password "BapxDisposable-$(openssl rand -hex 16)" \
               --interactive no \
               --force \
               --with-debs /tmp/hestiacp-src/debs \
               ${{ env.INSTALL_APACHE_ARGS }} \
               --clamav no \
-              --spamassassin no
+              --spamassassin no > /tmp/bapx-fixture-install.log 2>&1 || {
+                echo "Disposable installer failed (potentially credential-bearing output suppressed)"
+                exit 1
+              }
 
             # The installer silently falls back to apt.hestiacp.com when a
             # local deb is missing, so assert the local builds were used and
@@ -130,50 +139,130 @@ jobs:
             done
           '
 
-      - name: Run BATS test suite
+      - name: Checkout exact fixture and Agency staged read
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: "1859d34d7f2997d6216586ffe6a93a6fa85572b5"
+          path: .bapx-api-fixtures
+          persist-credentials: false
+          sparse-checkout: |
+            test/bapx-hestia-api-local.py
+            test/bapx-agency-api-driver.py
+            test/bapx-smtp-quota-local.py
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout exact Agency source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: getwinharris/agency
+          ref: "348cc6b6afa9d24a1a7b13472047b6686de267e6"
+          path: .bapx-agency
+          persist-credentials: false
+
+      - name: Build the pinned Agency loopback-only probe
+        working-directory: .bapx-agency/core
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '348cc6b6afa9d24a1a7b13472047b6686de267e6'
+          rustup default stable
+          cargo build --locked --features hosting-read-staging --example hosting-read-staging
+
+      - name: Run real owner-bound Hestia and Agency receipt in disposable container
+        run: |
+          docker exec -i hestia-ci bash -s <<'BAPX_TEST'
+          set -euo pipefail
+          test -f /.dockerenv
+          test "$(id -u)" = 0
+          case "$(hostname)" in hestia-dev.local|hestia.local.test) ;; *) exit 1 ;; esac
+          umask 077
+          work="$(mktemp -d /tmp/bapx-api-ca.XXXXXXXX)"
+          ssl_dir=/usr/local/hestia/ssl
+          restore_needed=0
+          restore() {
+            status=$?
+            trap - EXIT
+            if [ "$restore_needed" = 1 ]; then
+              if cp -p "$work/original.crt" "$ssl_dir/certificate.crt" &&
+                 cp -p "$work/original.key" "$ssl_dir/certificate.key" &&
+                 cmp -s "$work/original.crt" "$ssl_dir/certificate.crt" &&
+                 cmp -s "$work/original.key" "$ssl_dir/certificate.key" &&
+                 kill -HUP "$(cat /run/hestia-nginx.pid)"; then
+                echo "PASS: original disposable Hestia TLS files restored"
+              else
+                echo "Disposable Hestia TLS restoration failed"
+                status=1
+              fi
+            fi
+            rm -rf -- "$work"
+            exit "$status"
+          }
+          trap restore EXIT
+
+          # Create a dedicated ephemeral private CA and SAN certificate.
+          # Never publish keys, proof files or installer logs.
+          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+            -subj "/CN=bapX disposable fixture CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -addext "subjectKeyIdentifier=hash" \
+            -keyout "$work/ca.key" -out "$work/ca.crt" > /dev/null 2>&1
+          openssl req -newkey rsa:2048 -nodes -sha256 \
+            -subj "/CN=hestia.local.test" -keyout "$work/leaf.key" \
+            -out "$work/leaf.csr" > /dev/null 2>&1
+          printf '%s\n' \
+            'basicConstraints=critical,CA:FALSE' \
+            'keyUsage=critical,digitalSignature,keyEncipherment' \
+            'extendedKeyUsage=serverAuth' \
+            'subjectKeyIdentifier=hash' \
+            'authorityKeyIdentifier=keyid,issuer' \
+            'subjectAltName=DNS:hestia.local.test,DNS:localhost,IP:127.0.0.1' \
+            > "$work/leaf.ext"
+          openssl x509 -req -sha256 -days 1 -in "$work/leaf.csr" \
+            -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial \
+            -extfile "$work/leaf.ext" -out "$work/leaf.crt" > /dev/null 2>&1
+          openssl verify -CAfile "$work/ca.crt" -verify_hostname hestia.local.test "$work/leaf.crt"
+          cp -p "$ssl_dir/certificate.crt" "$work/original.crt"
+          cp -p "$ssl_dir/certificate.key" "$work/original.key"
+          restore_needed=1
+          cat "$work/leaf.crt" "$work/ca.crt" > "$ssl_dir/certificate.crt"
+          cat "$work/leaf.key" > "$ssl_dir/certificate.key"
+          kill -HUP "$(cat /run/hestia-nginx.pid)"
+
+          ready=0
+          for attempt in {1..20}; do
+            if curl --noproxy '*' --silent --cacert "$work/ca.crt" \
+               --resolve hestia.local.test:8083:127.0.0.1 --max-time 5 \
+               https://hestia.local.test:8083/api/index.php -o /dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = 1
+
+          BAPX_DISPOSABLE_API_TEST=1 \
+            BAPX_FIXTURE_SOURCE_SHA=6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0 \
+            BAPX_FIXTURE_CA_PEM="$work/ca.crt" \
+            BAPX_FIXTURE_TLS_NAME=hestia.local.test \
+            python3 -B /hestiacp-git/.bapx-api-fixtures/test/bapx-agency-api-driver.py
+          BAPX_TEST
+
+      - name: Diagnose stock SMTP quota recovery and independent HTTPS continuity
         run: |
           docker exec hestia-ci bash -lc '
-            set -euxo pipefail
-            cd /hestiacp-git
-            if ! command -v bats >/dev/null 2>&1; then
-              test/test_helper/bats-core/install.sh /usr/local
-            fi
-            # test/restore.bats expects the domain of its test backups to
-            # resolve locally
-            grep -q "test.hestia.com" /etc/hosts || echo "127.0.0.1 test.hestia.com" >> /etc/hosts
-            bats test/mysql_grants.bats test/test.bats test/ipv6.bats test/upgrade/1.10.6.bats test/upgrade/1.10.7.bats test/restore.bats
+            set -euo pipefail
+            BAPX_DISPOSABLE_API_TEST=1 \
+              BAPX_FIXTURE_SOURCE_SHA=6e1d84cb7a64f9840e8f702e0f31fc17c8127bc0 \
+              python3 -B /hestiacp-git/.bapx-api-fixtures/test/bapx-smtp-quota-local.py
           '
 
-      - name: Collect logs on failure
+      - name: Failure diagnostics without fixture credentials
         if: failure()
         run: |
-          docker exec hestia-ci bash -lc 'journalctl --no-pager -n 500' || true
-          docker exec hestia-ci bash -lc 'ls -la /root/hst_install_backups || true' || true
-          docker exec hestia-ci bash -lc 'tail -n 500 /root/hst_install_backups/hst_install-*.log || true' || true
-          echo "--- apache2/nginx/php-fpm unit logs (full run, not just the last 500 journal lines) ---"
-          docker exec hestia-ci bash -lc 'journalctl --no-pager -u apache2 -u nginx -u "php*-fpm*"' || true
-          echo "--- apache2/nginx service status ---"
-          docker exec hestia-ci bash -lc 'systemctl status apache2 nginx --no-pager -l' || true
-          echo "--- apachectl / nginx config test ---"
-          docker exec hestia-ci bash -lc 'apachectl configtest; nginx -t' || true
-          echo "--- per-domain apache/nginx error logs ---"
-          docker exec hestia-ci bash -lc 'tail -n 200 /var/log/apache2/domains/*.error.log /var/log/apache2/error.log 2>/dev/null' || true
-          echo "--- registered IPs (primary_ipv6 auto-registration included) ---"
-          docker exec hestia-ci bash -lc 'grep -r "" /usr/local/hestia/data/ips/ 2>/dev/null' || true
-          echo "--- generated vhost configs for any web domain ---"
-          docker exec hestia-ci bash -lc 'find /home -path "*/conf/web/*/apache2.conf" -o -path "*/conf/web/*/nginx.conf" | xargs -r -I{} sh -c "echo ===={}====; cat {}"' || true
+          docker exec hestia-ci bash -lc 'systemctl is-active hestia nginx exim4 dovecot || true' || true
 
-      - name: Cleanup container
+      - name: Cleanup disposable container
         if: always()
         run: |
           docker rm -f hestia-ci || true
           docker network rm hestia-ci-net || true
-
-  # Same suite against an nginx-only install (no Apache2). Runs in parallel
-  # with the nginx + Apache2 job on its own runner and container.
-  docker-bats-nginx:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 120
-    env:
-      INSTALL_APACHE_ARGS: "--apache no"
-    steps: *bats-steps
