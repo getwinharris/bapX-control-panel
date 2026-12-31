@@ -142,7 +142,7 @@ jobs:
       - name: Checkout exact fixture and Agency staged read
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: "f66727ba051147832fcd8212ae260035364a7483"
+          ref: "1859d34d7f2997d6216586ffe6a93a6fa85572b5"
           path: .bapx-api-fixtures
           persist-credentials: false
           sparse-checkout: |
@@ -247,7 +247,7 @@ jobs:
             python3 -B /hestiacp-git/.bapx-api-fixtures/test/bapx-agency-api-driver.py
           BAPX_TEST
 
-      - name: Test stock SMTP quota recovery and independent HTTPS continuity
+      - name: Diagnose stock SMTP quota recovery and independent HTTPS continuity
         run: |
           docker exec hestia-ci bash -lc '
             set -euo pipefail
