@@ -1,0 +1,53 @@
+{
+	"format": 1,
+	"origin": "https://apt.hestiacp.com",
+	"suite": "resolute",
+	"architecture": "amd64",
+	"source": "7f61ab55ac505503bb0ef685b8a920ad83094694",
+	"overlaySource": "d84cc0afba6e5ee785009aa04569d8a017e86a4a",
+	"signedDate": "Thu, 17 Dec 2026 19:04:57 +0000",
+	"fingerprint": "159F0BD6EC2656F183BFD07BA189E93654F0B0E5",
+	"keySha256": "0020f1fb33bc0c53062a967b5c87fb51fd42550ab7ada15824cc1e4882b40dea",
+	"inReleaseSha256": "41f99e1fa3af825d63ab4617dd824227b1f6415270123c1b8c6f1fcb564f4f31",
+	"packagesSha256": "dd09e4c1c869f1c5108f31a18a7b2a81cb115a0ca004dd172eb9ff99b17b92e1",
+	"stockQuotaSha256": "452c3f6b23b793e37dc7b243b68a205413c04c1b36043ececf565d5afb902089",
+	"overlayQuotaSha256": "88a6d7c52fa4f530857ba05e2a49abdb0549afb5167d85fb3a649f9ebe989bab",
+	"packages": [
+		{
+			"Package": "hestia",
+			"Architecture": "amd64",
+			"Version": "1.10.11-1+ubuntu26.04",
+			"Filename": "pool/resolute/main/h/hestia/hestia_1.10.11-1+ubuntu26.04_amd64.deb",
+			"SHA256": "fbc4f6f0449bffcc5980527b821076e37643c8467810008670b07567bf427e2a",
+			"SHA512": "39aa06fbce89c6588ef6d9be74ff39a8c681c6b89e2733cad0d8f720c1c03f81e7a912ffe748c1368e699f816fa274cd12ab30201e4c83982b20e01890f255b1",
+			"Size": "2133980"
+		},
+		{
+			"Package": "hestia-nginx",
+			"Architecture": "amd64",
+			"Version": "1.30.9-1+ubuntu26.04",
+			"Filename": "pool/resolute/main/h/hestia-nginx/hestia-nginx_1.30.9-1+ubuntu26.04_amd64.deb",
+			"SHA256": "55b191402f0a62dcd39c52a265dcbf2f84a034002bd0186eb41c5e99360050ae",
+			"SHA512": "31071f01c6a0758b1fd337ae038346946386ba5b1a40139314aea5ff4d4a68dc39f724c50bd2ff752473c180f53c5e42bd49ee83515ba2479dd0ef04bf194960",
+			"Size": "3927068"
+		},
+		{
+			"Package": "hestia-php",
+			"Architecture": "amd64",
+			"Version": "8.5.14-1+ubuntu26.04",
+			"Filename": "pool/resolute/main/h/hestia-php/hestia-php_8.5.14-1+ubuntu26.04_amd64.deb",
+			"SHA256": "e0d59746de664f806bc9b06ea028ab9a7888187383b3d454361bd444403dbe9e",
+			"SHA512": "6f5e409af89872fe9e049dd52c9f83e8ab9b0787743e47127b5ce3bc64852d447d1e0678b86a0cf3ae1f0c0d160ebc780c63413386af301054f507d6f21bba6d",
+			"Size": "89960180"
+		},
+		{
+			"Package": "hestia-web-terminal",
+			"Architecture": "amd64",
+			"Version": "1.0.6-4+ubuntu26.04",
+			"Filename": "pool/resolute/main/h/hestia-web-terminal/hestia-web-terminal_1.0.6-4+ubuntu26.04_amd64.deb",
+			"SHA256": "544b5d95b64e6a22fa80a335c981d20cb872a68a184cf6cf4c02f33f9f3b7327",
+			"SHA512": "6be2d098dd7b25f08e3843163550e03b72bf394ae4a9b107944485a01be0072690a6b98cb034b5cf71d728592cf8a6e85183225db71485a689d7e87073aaa053",
+			"Size": "8364864"
+		}
+	]
+}
