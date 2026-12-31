@@ -353,13 +353,30 @@ def main(static_path, helper, core, runner, source):
             assert changed["nativeWrites"] == 1 and changed["reconciled"]
             assert call(static, runner, root, proof, "deploy", a, rev_b)["nativeWrites"] == 0
             strict_health(static, native, a, ca, expected_b, rev_b)
-            marker_dir = Path("/home") / a["user"] / "bapx-fixture-private-data"
+            # Native Hestia homes are deliberately ACL read/execute only.
+            # Reuse the domain's precreated owner-writable private directory,
+            # outside every selected public release; never relax home/parent
+            # permissions or bypass ownership with an operator-written marker.
+            private = Path("/home") / a["user"] / "web" / a["domain"] / "private"
+            uid = pwd.getpwnam(a["user"]).pw_uid
+            assert private.resolve() == private and private.is_dir() and private.stat().st_uid == uid
+            assert static.execute("runuser", "-u", a["user"], "--", "test", "-w", str(private)).returncode == 0
+            assert static.execute("runuser", "-u", a["user"], "--", "test", "-x", str(private)).returncode == 0
+            marker_dir = private / "bapx-fixture-private-data"
+            assert not os.path.lexists(marker_dir)
             static.execute("runuser", "-u", a["user"], "--", "mkdir", "-m", "700", str(marker_dir))
+            assert marker_dir.resolve() == marker_dir and marker_dir.stat().st_uid == uid
+            assert stat.S_IMODE(marker_dir.stat().st_mode) == 0o700
             marker = marker_dir / "business.bin"
             static.execute("runuser", "-u", a["user"], "--", "python3", "-c",
                            "import os,sys; f=os.open(sys.argv[1],os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600); os.write(f,sys.stdin.buffer.read()); os.fsync(f); os.close(f)",
                            str(marker), data=b"New synthetic private business data after B\n")
+            assert marker.resolve() == marker and marker.is_file() and marker.stat().st_uid == uid
+            assert stat.S_IMODE(marker.stat().st_mode) == 0o600 and marker.stat().st_nlink == 1
             assert static.execute("runuser", "-u", b["user"], "--", "cat", str(marker), success=False).returncode != 0
+            private_path = "/private/bapx-fixture-private-data/business.bin"
+            hidden = static.fetch_site(a, ca, private_path, None, allowed_status=(403, 404))
+            assert b"New synthetic private business data after B" not in hidden
             rev_restore, staged_restore, expected_restore = selected_source(a, static.OSS_PIN)
             assert rev_restore not in (rev_a, rev_b) and expected_restore == expected_a
             materialize_owner(static, a, rev_restore, staged_restore, expected_restore)
@@ -369,6 +386,10 @@ def main(static_path, helper, core, runner, source):
             assert call(static, runner, root, proof, "deploy", a, rev_restore)["nativeWrites"] == 0
             strict_health(static, native, a, ca, expected_a, rev_restore)
             assert marker.read_bytes() == b"New synthetic private business data after B\n"
+            assert marker.stat().st_uid == uid and stat.S_IMODE(marker.stat().st_mode) == 0o600
+            assert static.execute("runuser", "-u", b["user"], "--", "cat", str(marker), success=False).returncode != 0
+            hidden = static.fetch_site(a, ca, private_path, None, allowed_status=(403, 404))
+            assert b"New synthetic private business data after B" not in hidden
             assert [snapshot_sibling(static, native, site, ca) for site in (b, sibling)] == sibling_before
             # Revoked protected project/selection cannot trigger another write.
             protected(root / "selection.json", {"version": 1, "selections": [selection(a, expired=True), selection(b)]})
