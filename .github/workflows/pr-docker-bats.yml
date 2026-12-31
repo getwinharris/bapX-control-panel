@@ -215,6 +215,24 @@ jobs:
           target/debug/cloudroom --version
           sha256sum target/debug/cloudroom target/debug/examples/hosting-write-staging
 
+      - name: Checkout and verify immutable official Public Suffix List source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: publicsuffix/list
+          ref: "fb7b2f6c14cfb03225337305b59adbc9a0fadc1e"
+          path: .bapx-psl
+          persist-credentials: false
+          sparse-checkout: public_suffix_list.dat
+          sparse-checkout-cone-mode: false
+
+      - name: Verify pinned official PSL data before the offline fixture
+        run: |
+          set -euo pipefail
+          test "$(git -C .bapx-psl rev-parse HEAD)" = 'fb7b2f6c14cfb03225337305b59adbc9a0fadc1e'
+          test "$(git hash-object .bapx-psl/public_suffix_list.dat)" = 'd50b4e50ad21ad14f07a3ee2b89569ec8b507c4b'
+          test -s .bapx-psl/public_suffix_list.dat
+          sha256sum .bapx-psl/public_suffix_list.dat
+
       - name: Run exact typed owner-bound native writes and strict HTTPS in disposable container
         run: |
           docker exec -i hestia-ci bash -s <<'BAPX_TEST'
@@ -223,18 +241,23 @@ jobs:
           test "$(id -u)" = 0
           case "$(hostname)" in hestia-dev.local|hestia.local.test) ;; *) exit 1 ;; esac
           umask 077
-          # Fail before any native API call if the pinned installer did not
-          # provide a fresh local PSL. Avoid a runtime publicsuffix.org fetch.
+          # Preseed the verified immutable official PSL in this fresh disposable
+          # container only; never require a live publicsuffix.org fetch at runtime.
           psl=/usr/local/hestia/data/extensions/public_suffix_list.dat
-          if ! test -s "$psl"; then
-            test -s /usr/share/publicsuffix/public_suffix_list.dat
-            dpkg-query -W publicsuffix
-            install -D -m 0644 /usr/share/publicsuffix/public_suffix_list.dat "$psl"
-            chmod 750 /usr/local/hestia/data/extensions
+          pinned_psl=/hestiacp-git/.bapx-psl/public_suffix_list.dat
+          if test -s "$psl"; then
+            echo "Installer PSL existed; fixture replaces it with the exact pinned official snapshot"
+          else
+            echo "Installer PSL absent; fixture seeds the exact pinned official snapshot"
           fi
-          test -s "$psl"
+          test -s "$pinned_psl"
+          test ! -L "$psl"
+          install -D -m 0644 "$pinned_psl" "$psl"
+          chmod 750 /usr/local/hestia/data/extensions
+          cmp -s "$pinned_psl" "$psl"
           test -z "$(find "$psl" -mtime +7 -print)"
           sha256sum "$psl"
+          echo "PASS: pinned official PSL preseed, exact bytes, fresh local cache"
           # All package/Git/Cargo assets have been retrieved. Block DNS
           # (including Docker's embedded resolver) and all nonlocal traffic
           # in this disposable container before any fixture key/API use.
