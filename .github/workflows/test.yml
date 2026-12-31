@@ -7,6 +7,22 @@ on:
       - main
 
 jobs:
+  rea-inventory:
+    name: Offline REA inventory
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify inventory boundary and generated evidence
+        run: |
+          python3 -B -m unittest discover -s rea -p 'test_*.py' -v
+          python3 -B rea/inventory.py check
+
   docs:
     name: Docs site
     runs-on: ubuntu-latest

@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 
@@ -13,16 +14,45 @@ API = "web/api/index.php"
 GENERATOR = "python3 -B rea/inventory.py generate"
 
 
+def tracked_path(name, *, output=False):
+    """Return a regular checkout path without following symlink components."""
+    relative = Path(name)
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        raise ValueError(f"Invalid checkout path: {name!r}")
+    path = ROOT
+    for part in relative.parts[:-1]:
+        path /= part
+        if not stat.S_ISDIR(path.lstat().st_mode):
+            raise ValueError(f"Not a checkout directory: {path.relative_to(ROOT)}")
+    path /= relative.name
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        if output:
+            return path
+        raise
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"Not a regular checkout file: {name!r}")
+    return path
+
+
 def inventory():
-    paths = subprocess.check_output(
-        ["git", "ls-files", "--", "bin/v-*", "func", "test/*.bats", API, CLI,
+    entries = subprocess.check_output(
+        ["git", "ls-files", "--stage", "-z", "--", "bin/v-*", "func", "test/*.bats", API, CLI,
          "docs/docs/reference/api.md", "docs/docs/server-administration/rest-api.md",
          "LICENSE"], cwd=ROOT, text=True
-    ).splitlines()
+    ).split("\0")
+    paths = []
+    for entry in filter(None, entries):
+        metadata, path = entry.split("\t", 1)
+        mode, _object, stage = metadata.split()
+        if mode not in ("100644", "100755") or stage != "0":
+            raise ValueError(f"Not a tracked regular file: {path!r}")
+        paths.append(path)
     digest = hashlib.sha256()
     files = {}
     for path in sorted(paths):
-        data = (ROOT / path).read_bytes()
+        data = tracked_path(path).read_bytes()
         digest.update(path.encode() + b"\0" + hashlib.sha256(data).digest())
         files[path] = data.decode()
 
@@ -77,8 +107,9 @@ def main():
         sys.stdout.write(reports[action][1])
         return
     stale = []
-    for name, content in reports.values():
-        path = ROOT / name
+    outputs = [(name, tracked_path(name, output=True), content)
+               for name, content in reports.values()]
+    for name, path, content in outputs:
         if action == "generate":
             path.write_bytes(content.encode())
         elif not path.is_file() or path.read_bytes() != content.encode():
@@ -88,4 +119,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        sys.exit(f"Inventory refused: {error}")
