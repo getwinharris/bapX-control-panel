@@ -137,11 +137,12 @@ def configure():
     auth = "\n\n".join(stanza(exim,n) for n in ("dovecot_plain","dovecot_login"))
     require("driver = dovecot" in auth and "/run/dovecot/auth-client" in auth, "native auth seam drift")
     domain_link = Path("/etc/exim4/domains")
-    if domain_link.exists() and domain_link.is_dir() and not domain_link.is_symlink():
-        require(not any(domain_link.iterdir()), "refusing nonempty distro domain directory")
-        domain_link.rmdir()
-    require(not domain_link.exists(), "unexpected domain path")
-    domain_link.symlink_to(ROOT/"domains", target_is_directory=True)
+    require(not domain_link.is_symlink(), "unexpected domain root link")
+    require(not domain_link.exists() or (domain_link.is_dir() and not any(domain_link.iterdir())),
+            "refusing nonempty distro domain directory")
+    mkdir(domain_link, 0o751, group="mail")
+    for domain in OWNER:
+        (domain_link/domain).symlink_to(ROOT/"domains"/domain, target_is_directory=True)
     # An explicit isolated local-only ACL. Deliberately omit Hestia's
     # trusted-loopback shortcut, remote routers, forwarding and system filter.
     config = """
@@ -426,7 +427,17 @@ def phase1():
     settings=run(EXIM,"-bP","exim_user","exim_group",check=False)
     print("EXIM RUNTIME IDENTITY", settings.stdout.strip(), flush=True)
     for address in (SENDER,SUPPORT,OTHER):
+        local,domain=address.split("@")
+        file=f"/etc/exim4/domains/{domain}/passwd"
+        readable=run("runuser","-u","Debian-exim","--","test","-r",file,check=False).returncode==0
+        lookup=run(EXIM,"-be","${lookup{"+local+"}lsearch{"+file+"}{FOUND}{MISSING}}",check=False)
+        print("DIRECT LOOKUP",address,"daemon-read",readable,"result",lookup.stdout.strip(),flush=True)
         result=run(EXIM,"-bt",address,check=False)
+        if result.returncode or "router = localuser" not in result.stdout:
+            debug=run(EXIM,"-d+route+lookup","-bt",address,check=False)
+            for line in debug.stderr.splitlines():
+                if re.search("condition|lookup failed|failed to open|permission denied|router declined|localuser router|no more routers",line,re.I):
+                    print("ROUTER DIAGNOSTIC",re.sub(r"\{BLF-CRYPT\}\S+","[synthetic hash]",line)[-500:],flush=True)
         require(result.returncode==0 and "router = localuser" in result.stdout and "transport = local_delivery" in result.stdout,
                 "native synthetic route failed: "+result.stdout.strip()[-400:])
     print("PASS: native synthetic addresses resolve to exact Hestia localuser/local_delivery only", flush=True)
