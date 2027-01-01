@@ -75,6 +75,7 @@ jobs:
         run: |
           if docker inspect bapx-mail-only >/dev/null 2>&1; then
             docker logs --tail 60 bapx-mail-only || true
+            docker exec bapx-mail-only sh -c 'tail -n 40 /var/lib/bapx-mail/logs/mainlog /var/lib/bapx-mail/logs/paniclog 2>/dev/null || true' || true
             docker rm -f bapx-mail-only
           fi
           if docker volume inspect bapx-mail-only-data >/dev/null 2>&1; then

@@ -20,7 +20,7 @@ from email.message import EmailMessage
 ROOT = Path("/var/lib/bapx-mail")
 SOURCE = Path("/fixture/source")
 EXIM = "/usr/sbin/exim4"
-EXCONF = "/etc/exim4/bapx-fixture.conf"
+EXCONF = "/etc/exim4/exim4.conf"
 DOVECONF = "/etc/dovecot/bapx-fixture.conf"
 HOST = "mail.bapx.test"
 SMTP_PORT, IMAP_PORT = 2525, 2993
@@ -198,6 +198,8 @@ protocols = imap
 listen = 127.0.0.1
 base_dir = /run/dovecot/
 state_dir = /var/lib/bapx-mail/dovecot-state
+log_path = /dev/stderr
+info_log_path = /dev/stderr
 default_login_user = dovecot
 auth_allow_cleartext = no
 auth_username_format = %{user | lower}
@@ -237,10 +239,11 @@ service auth {
 !include /fixture/source/90-quota.conf
 """.strip()+"\n"
     put(DOVECONF, dov, 0o644)
-    result = run(EXIM, "-C", EXCONF, "-bV", check=False)
+    result = run(EXIM, "-bV", check=False)
     if result.returncode:
         print("Exim configuration diagnostics:", result.stderr[-2000:], flush=True)
         raise RuntimeError("Invalid Exim configuration")
+    require(EXCONF in result.stdout, "Exim did not select the exact ordinary fixture configuration")
     result = run("doveconf","-c",DOVECONF,"-n",check=False)
     if result.returncode:
         print("Dovecot configuration diagnostics:", result.stderr[-2000:], flush=True)
@@ -253,7 +256,7 @@ def serve():
     configure()
     children = [
         subprocess.Popen(["dovecot","-F","-c",DOVECONF]),
-        subprocess.Popen([EXIM,"-C",EXCONF,"-bdf","-q1h"]),
+        subprocess.Popen([EXIM,"-bdf","-q1h"]),
     ]
     def stop(*_):
         for c in children:
@@ -292,14 +295,16 @@ def imap(address):
 
 def wait_ready():
     end = time.monotonic()+25
+    last = "not attempted"
     while time.monotonic()<end:
         try:
             with smtp() as client: require(client.has_extn("auth"),"TLS auth not advertised")
             with imap(SUPPORT): pass
             return
-        except (OSError, smtplib.SMTPException, imaplib.IMAP4.error):
+        except (OSError, smtplib.SMTPException, imaplib.IMAP4.error) as exc:
+            last = type(exc).__name__ + " code=" + str(getattr(exc, "smtp_code", getattr(exc, "errno", "")))
             time.sleep(.4)
-    raise RuntimeError("restricted mail service not ready")
+    raise RuntimeError("restricted mail service not ready: " + last)
 
 def message(sender, recipient, text):
     item=EmailMessage()
@@ -336,7 +341,7 @@ def delivered(client,mid):
     raise RuntimeError("local delivery missing")
 
 def queued(qid):
-    return qid in run(EXIM,"-C",EXCONF,"-bp").stdout.split()
+    return qid in run(EXIM,"-bp").stdout.split()
 
 def qlogs(qid):
     path=ROOT/"logs"/"mainlog"
@@ -451,7 +456,7 @@ def phase2():
         require(quota(box)<before and not search(box,receipt["filler"]),"filler remained present")
         cached,physical=usage(SUPPORT)
         require(cached==physical,"Maildir++ cache diverges from physical message bytes")
-        run(EXIM,"-C",EXCONF,"-M",qid)
+        run(EXIM,"-M",qid)
         delivered(box,receipt["deferred"])
         require(not queued(qid),"exact queue did not complete")
         logs=qlogs(qid)
