@@ -94,6 +94,57 @@ jobs:
           test "$(git hash-object .bapx-apt-fixture/test/bapx-official-apt-lock.json)" = '3d5a3fc5937ea124337b839371c1b125434eb76d'
           python3 -B .bapx-apt-fixture/test/bapx-official-apt.py fetch "$RUNNER_TEMP/bapx-official-stock" "$GITHUB_WORKSPACE"
 
+      - name: Checkout exact Node A and B genuine MIT sample
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: Azure-Samples/nodejs-docs-hello-world
+          ref: "d639e085433a8660aecf191c3662ad9280fb70f7"
+          path: .bapx-node-a
+          persist-credentials: false
+
+      - name: Checkout second exact upstream Node revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: Azure-Samples/nodejs-docs-hello-world
+          ref: "b2a2c856ffd3f0cec07caaadf3bb286da8a45f27"
+          path: .bapx-node-b
+          persist-credentials: false
+
+      - name: Checkout exact reviewed disposable Node fixture
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .bapx-node-fixture
+          persist-credentials: false
+          sparse-checkout: |
+            test/bapx-node-edge-local.py
+            test/bapx-node-panel.py
+            test/bapx-node-relay.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Verify Node sample identity and pre-pull immutable official runtime
+        run: |
+          set -euo pipefail
+          test "$(git -C .bapx-node-fixture rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
+          test "$(git -C .bapx-node-a rev-parse HEAD)" = 'd639e085433a8660aecf191c3662ad9280fb70f7'
+          test "$(git -C .bapx-node-b rev-parse HEAD)" = 'b2a2c856ffd3f0cec07caaadf3bb286da8a45f27'
+          test "$(git -C .bapx-node-a rev-parse HEAD:index.js)" = '7e2d3f3fde0ad1ae18249d9174257fbbd975512c'
+          test "$(git -C .bapx-node-b rev-parse HEAD:index.js)" = 'a734b03a5b713da84ae9d4e605d0c076e4d3fdb7'
+          for src in .bapx-node-a .bapx-node-b; do
+            test "$(git -C "$src" rev-parse HEAD:LICENSE)" = '4b1ad51b2f0efc36f38aa3349a9f30fbd9217547'
+            test "$(git -C "$src" rev-parse HEAD:package.json)" = '20a6152b3a103df16cea94e19031cad8024c4899'
+          done
+          # Official Docker Hub library/node linux/amd64 manifest and independently
+          # verified config digest, not an unpinned tag or npm install.
+          docker pull --platform linux/amd64 docker.io/library/node@sha256:d45d78e7929b46875bbd4e29bea672d5bc48186c6c3588306521c815e78352d6
+          archive="$RUNNER_TEMP/bapx-node-image.tar"
+          test ! -e "$archive" && test ! -L "$archive"
+          docker image save --output "$archive" docker.io/library/node@sha256:d45d78e7929b46875bbd4e29bea672d5bc48186c6c3588306521c815e78352d6
+          python3 -B .bapx-node-fixture/test/bapx-node-edge-local.py --verify-image "$archive"
+          sudo chown 0:0 "$archive"
+          sudo chmod 0600 "$archive"
+          python3 -B -c 'import pathlib; [compile(x.read_bytes(),str(x),"exec") for x in pathlib.Path(".bapx-node-fixture/test").glob("*.py")]'
+
       - name: Build exact disposable CI container (not Hestia source packages)
         run: |
           set -euo pipefail
@@ -285,52 +336,6 @@ jobs:
           test -s .bapx-psl/public_suffix_list.dat
           sha256sum .bapx-psl/public_suffix_list.dat
 
-      - name: Checkout exact Node A and B genuine MIT sample
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: Azure-Samples/nodejs-docs-hello-world
-          ref: "d639e085433a8660aecf191c3662ad9280fb70f7"
-          path: .bapx-node-a
-          persist-credentials: false
-
-      - name: Checkout second exact upstream Node revision
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: Azure-Samples/nodejs-docs-hello-world
-          ref: "b2a2c856ffd3f0cec07caaadf3bb286da8a45f27"
-          path: .bapx-node-b
-          persist-credentials: false
-
-      - name: Checkout exact reviewed disposable Node fixture
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: .bapx-node-fixture
-          persist-credentials: false
-          sparse-checkout: |
-            test/bapx-node-edge-local.py
-            test/bapx-node-panel.py
-            test/bapx-node-relay.mjs
-          sparse-checkout-cone-mode: false
-
-      - name: Verify Node sample identity and pre-pull immutable official runtime
-        run: |
-          set -euo pipefail
-          test "$(git -C .bapx-node-fixture rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
-          test "$(git -C .bapx-node-a rev-parse HEAD)" = 'd639e085433a8660aecf191c3662ad9280fb70f7'
-          test "$(git -C .bapx-node-b rev-parse HEAD)" = 'b2a2c856ffd3f0cec07caaadf3bb286da8a45f27'
-          test "$(git -C .bapx-node-a rev-parse HEAD:index.js)" = '7e2d3f3fde0ad1ae18249d9174257fbbd975512c'
-          test "$(git -C .bapx-node-b rev-parse HEAD:index.js)" = 'a734b03a5b713da84ae9d4e605d0c076e4d3fdb7'
-          for src in .bapx-node-a .bapx-node-b; do
-            test "$(git -C "$src" rev-parse HEAD:LICENSE)" = '4b1ad51b2f0efc36f38aa3349a9f30fbd9217547'
-            test "$(git -C "$src" rev-parse HEAD:package.json)" = '20a6152b3a103df16cea94e19031cad8024c4899'
-          done
-          # Official Docker Hub library/node linux/amd64 manifest and independently
-          # verified config digest, not an unpinned tag or npm install.
-          docker pull --platform linux/amd64 docker.io/library/node@sha256:d45d78e7929b46875bbd4e29bea672d5bc48186c6c3588306521c815e78352d6
-          test "$(docker image inspect --format '{{.Id}}' docker.io/library/node@sha256:d45d78e7929b46875bbd4e29bea672d5bc48186c6c3588306521c815e78352d6)" = 'sha256:2f35c3d18013b7d65e31c40f0602e4c0a65a18efc65c16e2b98497f13f4da921'
-          python3 -B -c 'import pathlib; [compile(x.read_bytes(),str(x),"exec") for x in pathlib.Path(".bapx-node-fixture/test").glob("*.py")]'
-
       - name: Preseed immutable PSL and block disposable panel network egress
         run: |
           docker exec -i hestia-ci bash -s <<'BAPX_TEST'
@@ -364,7 +369,7 @@ jobs:
           sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_OS="$RUNNER_OS" BAPX_DISPOSABLE_NODE_EDGE=1 \
             python3 -B .bapx-node-fixture/test/bapx-node-edge-local.py \
             "$RUNNER_TEMP/bapx-node-edge-data" "$GITHUB_WORKSPACE/.bapx-node-a" "$GITHUB_WORKSPACE/.bapx-node-b" \
-            "$GITHUB_WORKSPACE/.bapx-node-fixture/test/bapx-node-relay.mjs"
+            "$GITHUB_WORKSPACE/.bapx-node-fixture/test/bapx-node-relay.mjs" "$RUNNER_TEMP/bapx-node-image.tar"
 
       - name: Reverify official stock and exact overlay after fixture
         run: |
@@ -385,3 +390,5 @@ jobs:
           test -z "$(docker ps -a --filter name=bapx-node-edge- --format '{{.Names}}')"
           test ! -L "$RUNNER_TEMP/bapx-node-edge-data"
           sudo rm -rf -- "$RUNNER_TEMP/bapx-node-edge-data"
+          test ! -L "$RUNNER_TEMP/bapx-node-image.tar"
+          sudo rm -f -- "$RUNNER_TEMP/bapx-node-image.tar"

@@ -1,4 +1,5 @@
 """Disposable CI-only Hestia edge + Node isolation fixture. No production issuer."""
+import gzip
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import time
 
 A="d639e085433a8660aecf191c3662ad9280fb70f7"
@@ -17,7 +19,9 @@ PINS={"A":(A,"7e2d3f3fde0ad1ae18249d9174257fbbd975512c",b"Hello World!"),
 FILES={"package.json":"20a6152b3a103df16cea94e19031cad8024c4899",
        "LICENSE":"4b1ad51b2f0efc36f38aa3349a9f30fbd9217547"}
 IMAGE="docker.io/library/node@sha256:d45d78e7929b46875bbd4e29bea672d5bc48186c6c3588306521c815e78352d6"
-IMAGE_ID="sha256:2f35c3d18013b7d65e31c40f0602e4c0a65a18efc65c16e2b98497f13f4da921"
+IMAGE_CONFIG="sha256:2f35c3d18013b7d65e31c40f0602e4c0a65a18efc65c16e2b98497f13f4da921"
+IMAGE_MANIFEST="sha256:d45d78e7929b46875bbd4e29bea672d5bc48186c6c3588306521c815e78352d6"
+VERIFIED_IMAGE_ID = None
 PANEL="hestia-ci"
 PANEL_SCRIPT="/hestiacp-git/.bapx-node-fixture/test/bapx-node-panel.py"
 NS_PREFIX="bapx-node-edge-"
@@ -51,6 +55,114 @@ def panel(*args,success=True):
 
 def inspect(name):
     return json.loads(docker("inspect",name).stdout)[0]
+
+def verified_image_ref(value):
+    return value in {f"{repo}@{IMAGE_MANIFEST}" for repo in
+                     ("node","library/node","docker.io/library/node","index.docker.io/library/node")}
+
+def verify_image_archive(archive):
+    """Prove manifest origin and actual saved immutable config. Docker 29's
+    containerd store uses manifest ID; classic uses image-config digest."""
+    image=inspect(IMAGE)
+    effective_id=image["Id"]
+    need(effective_id in {IMAGE_CONFIG,IMAGE_MANIFEST},
+         "Unrecognized effective Docker image identity")
+    need(any(verified_image_ref(x) for x in image.get("RepoDigests",[])) and
+         image["Os"]=="linux" and image["Architecture"]=="amd64" and
+         "NODE_VERSION=24.18.0" in image["Config"]["Env"],
+         "Exact official repository digest or platform/version absent")
+    need(archive.is_file() and not archive.is_symlink(), "Missing saved local image archive")
+    def file_digest(data):return "sha256:"+hashlib.sha256(data).hexdigest()
+    def valid_path(value):
+        return isinstance(value,str) and not value.startswith("/") and ".." not in Path(value).parts
+    with tarfile.open(archive,"r:") as source:
+        entries={}
+        for member in source.getmembers():
+            name=member.name.removeprefix("./")
+            need(valid_path(name) and name not in entries,"Unsafe/duplicate archive path")
+            entries[name]=member
+        def read(name):
+            need(valid_path(name) and name in entries,"Saved image metadata missing")
+            member=entries[name]
+            need(member.isfile() and 0<member.size<=4*1024*1024,"Invalid saved image metadata")
+            stream=source.extractfile(member)
+            need(stream is not None,"Missing saved metadata bytes")
+            with stream:return stream.read()
+        def layer_hash(name,uncompressed=False):
+            need(valid_path(name) and name in entries and entries[name].isfile(),"Missing saved image layer")
+            member=entries[name]
+            need(0<member.size<=512*1024*1024,"Unexpected saved layer size")
+            stream=source.extractfile(member)
+            need(stream is not None,"Missing saved layer bytes")
+            h=hashlib.sha256(); total=0
+            with stream:
+                first=stream.read(2);stream.seek(0)
+                contents=gzip.GzipFile(fileobj=stream) if uncompressed and first==b"\x1f\x8b" else stream
+                while chunk:=contents.read(1024*1024):
+                    total+=len(chunk);need(total<=1024*1024*1024,"Unexpected decompressed layer size");h.update(chunk)
+                if contents is not stream:contents.close()
+            return "sha256:"+h.hexdigest()
+        def check_config(data):
+            need(file_digest(data)==IMAGE_CONFIG,"Saved image config digest differs from official config")
+            config=json.loads(data)
+            need(config["architecture"]=="amd64" and config["os"]=="linux" and
+                 "NODE_VERSION=24.18.0" in config["config"]["Env"] and
+                 len(config["rootfs"]["diff_ids"])==5,"Saved image config platform/layer mismatch")
+            return config["rootfs"]["diff_ids"]
+        legacy=False
+        oci=False
+        exact_oci=False
+        if "manifest.json" in entries:
+            rows=json.loads(read("manifest.json"))
+            need(isinstance(rows,list) and len(rows)==1,"Ambiguous saved legacy image manifest")
+            row=rows[0]
+            config_name=row["Config"]
+            legacy_diff_ids=check_config(read(config_name))
+            legacy_layers=row["Layers"]
+            need(isinstance(row["Layers"],list) and len(row["Layers"])==5 and
+                 all(valid_path(p) and p in entries and entries[p].isfile() for p in row["Layers"]),
+                 "Saved legacy manifest missing layer content")
+            legacy=True
+        if "index.json" in entries:
+            index=json.loads(read("index.json"))
+            descriptors=index.get("manifests",[])
+            # The exact single-platform pull has one stored image manifest.
+            # It may also have an explicit platform record.
+            selected=[x for x in descriptors if x.get("platform",{}).get("architecture","amd64")=="amd64"
+                      and x.get("platform",{}).get("os","linux")=="linux"]
+            need(len(selected)==1,"Ambiguous saved OCI image manifest")
+            descriptor=selected[0]["digest"]
+            need(re.fullmatch(r"sha256:[0-9a-f]{64}",descriptor) is not None,
+                 "Invalid saved OCI manifest digest")
+            manifest_data=read("blobs/sha256/"+descriptor.split(":")[1])
+            need(file_digest(manifest_data)==descriptor,"Saved OCI manifest bytes differ from its descriptor")
+            manifest=json.loads(manifest_data)
+            need(manifest.get("config",{}).get("digest")==IMAGE_CONFIG,
+                 "Saved OCI manifest refers to different config")
+            check_config(read("blobs/sha256/"+IMAGE_CONFIG.split(":")[1]))
+            need(len(manifest.get("layers",[]))==5 and all(
+                 re.fullmatch(r"sha256:[0-9a-f]{64}", x.get("digest","")) and
+                 ("blobs/sha256/"+x["digest"].split(":")[1]) in entries
+                 for x in manifest["layers"]), "Saved OCI layer entries missing")
+            for descriptor_layer in manifest["layers"]:
+                layer_name="blobs/sha256/"+descriptor_layer["digest"].split(":")[1]
+                need(layer_hash(layer_name)==descriptor_layer["digest"],"Saved OCI layer bytes fail digest")
+            oci=True
+            exact_oci=descriptor==IMAGE_MANIFEST
+            # Legacy exports can generate a tar-specific manifest. An engine
+            # identifying the image by official manifest must preserve that
+            # exact manifest in its local OCI export, never a substitute.
+            need(exact_oci or (effective_id==IMAGE_CONFIG and legacy),
+                 "Saved OCI manifest does not preserve exact pulled identity")
+        need(legacy or oci, "Saved image does not contain verifiable manifest metadata")
+        if legacy and not oci:
+            for layer_name,diff_id in zip(legacy_layers,legacy_diff_ids,strict=True):
+                need(layer_hash(layer_name,uncompressed=True)==diff_id,"Saved legacy layer bytes fail config diff ID")
+        need(effective_id!=IMAGE_MANIFEST or exact_oci,
+             "Manifest-addressed Docker image has no exact saved OCI manifest")
+    print(f"PASS verified official Node image: local ID {effective_id}, RepoDigest {IMAGE_MANIFEST}, "
+          f"saved config {IMAGE_CONFIG}, legacy={legacy}, oci={oci}, exactOfficialManifest={exact_oci}",flush=True)
+    return effective_id
 
 def safe_root(path):
     need(path.is_dir() and not path.is_symlink() and path.stat().st_uid==0,
@@ -97,7 +209,7 @@ def check_source(release,expected):
 
 def verify_container(name, uid, gid, network, mounts, memory, nanos):
     x=inspect(name);h=x["HostConfig"];cfg=x["Config"]
-    need(x["Image"]==IMAGE_ID and cfg["User"]==f"{uid}:{gid}" and cfg["Image"]==IMAGE,
+    need(VERIFIED_IMAGE_ID is not None and x["Image"]==VERIFIED_IMAGE_ID and cfg["User"]==f"{uid}:{gid}" and verified_image_ref(cfg["Image"]),
          "Unexpected worker image or UID")
     need(not h["Privileged"] and h["ReadonlyRootfs"] and h["NetworkMode"]==network
          and "ALL" in h["CapDrop"] and not h.get("CapAdd") and any(x in {"no-new-privileges","no-new-privileges=true","no-new-privileges:true"} for x in h["SecurityOpt"])
@@ -317,9 +429,8 @@ def main():
     base=Path(sys.argv[1]).resolve();a=Path(sys.argv[2]).resolve();b=Path(sys.argv[3]).resolve();relay=Path(sys.argv[4]).resolve()
     safe_root(base)
     need(base.name=="bapx-node-edge-data" and relay.is_file() and not relay.is_symlink(),"Unexpected fixture paths")
-    image=inspect(IMAGE)
-    need(image["Id"]==IMAGE_ID and image["Os"]=="linux" and image["Architecture"]=="amd64"
-         and "NODE_VERSION=24.18.0" in image["Config"]["Env"],"Official Node image config changed")
+    global VERIFIED_IMAGE_ID
+    VERIFIED_IMAGE_ID=verify_image_archive(Path(sys.argv[5]).resolve())
     # Root-owned copy, only this exact relay file ever mounted to sidecars.
     relay_copy=base/"relay.mjs";relay_copy.write_bytes(relay.read_bytes());os.chown(relay_copy,0,0);relay_copy.chmod(0o444)
     config=panel("setup").stdout.decode().splitlines()
@@ -336,4 +447,8 @@ def main():
                  "Unexpected worker containers after setup failure")
         result=panel("cleanup");print(result.stdout.decode().strip(),flush=True)
 
-if __name__=="__main__":main()
+if __name__=="__main__":
+    if len(sys.argv)==3 and sys.argv[1]=="--verify-image":
+        verify_image_archive(Path(sys.argv[2]))
+    else:
+        main()
