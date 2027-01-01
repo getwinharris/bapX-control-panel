@@ -45,8 +45,8 @@ jobs:
           docker exec bapx-mail-only sh -c '
             set -eu
             test ! -e /usr/local/hestia
-            dpkg-query -W -f="${binary:Package}\t${Version}\t${Installed-Size}\n" exim4-daemon-heavy dovecot-core dovecot-imapd
-            dpkg-query -W -f="${binary:Package}\t${db:Status-Status}\n" > /tmp/bapx-package-list
+            dpkg-query -W -f="\${binary:Package}\t\${Version}\t\${Installed-Size}\n" exim4-daemon-heavy dovecot-core dovecot-imapd
+            dpkg-query -W -f="\${binary:Package}\t\${db:Status-Status}\n" > /tmp/bapx-package-list
             if awk -F "\t" '\''$2=="installed" {print $1}'\'' /tmp/bapx-package-list | grep -E "^(hestia|hestia-nginx|hestia-php|hestia-web-terminal|nginx|nginx-core|apache2|mariadb-server|mysql-server|postgresql|proftpd|vsftpd|bind9|dovecot-pop3d|clamav-daemon|spamassassin)(:|$)"; then echo "Unexpected daemon package"; exit 1; fi
             echo "PASS: no panel/web/SQL/FTP/DNS/POP3/antivirus daemon package"
           '
