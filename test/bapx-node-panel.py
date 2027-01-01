@@ -130,26 +130,36 @@ def setup(ns):
         native.cli("v-add-web-domain", owner, domain, "", "no", "none")
         require(native.cli("v-list-dns-domain", owner, domain, "json", success=False).returncode == 3,
                 "Unexpected DNS zone")
+        php_selected = None
         if kind == "node":
             native.cli("v-change-web-domain-tpl", owner, domain, TEMPLATE, "no")
         else:
             docroot = Path("/home") / owner / "web" / domain / "public_html"
             require(not docroot.is_symlink(), "Unexpected docroot link")
             filename = "index.html" if kind == "static" else "index.php"
+            if kind == "php":
+                # Match #12 native PHP publish: put code in an immutable child
+                # and select it with the native docroot/rebuild/reload path.
+                php_selected = docroot / "bapx-php-anchor-a"
+                php_selected.mkdir(mode=0o755)
+                os.chown(php_selected, user["uid"], user["gid"])
+                php_selected.chmod(0o755)
             content = EXPECTED["static"] if kind == "static" else b'<?php header("Content-Type: text/plain"); echo "bapX native PHP fixture\n";'
-            target = docroot / filename
+            target = (php_selected if php_selected is not None else docroot) / filename
             target.write_bytes(content)
             os.chown(target, user["uid"], user["gid"])
             target.chmod(0o644)
-            if kind == "php" and (docroot / "index.html").is_file():
-                (docroot / "index.html").unlink()
         fingerprint = site_tls(ns, native, ca, owner, domain, serial)
+        if php_selected is not None:
+            native.cli("v-change-web-domain-docroot", owner, domain, domain, php_selected.name, "", "reload")
         row = ns["native_row"](native, "v-list-web-domain", domain, owner, domain)
         require(row["SSL"] == "yes" and row["SUSPENDED"] == "no", "Native domain not ready")
         if kind == "node":
             require(row["TPL"] == TEMPLATE, "Fixed edge template not selected")
         sites[name] = {**user, "domain":domain, "kind":kind, "ip":row["IP"],
                        "local_ip":ns["local_ip"](native, row["IP"]), "cert":fingerprint}
+        if php_selected is not None:
+            sites[name]["php_selected"]=str(php_selected)
     for plan, user in users.items():
         row = ns["native_row"](native, "v-list-user-package", user["owner"], user["owner"])
         require(row["WEB_DOMAINS"] == str(user["limit"]), "Plan site cap changed")
@@ -162,7 +172,63 @@ def setup(ns):
     native.cli("v-restart-web", "reload")
     ns["execute"]("nginx", "-t")
     (STATE / "state.json").write_text(json.dumps({"pin":PIN, "sites":sites}, sort_keys=True))
+    # The PHP baseline must be genuinely healthy before any Node container
+    # is started. Preserve the original strict post-transition anchor checks.
+    verify_php_anchor(ns, native, sites["max-php"])
     print("BAPX_PANEL_STATE " + json.dumps(sites, sort_keys=True))
+
+def verify_php_anchor(ns, native, site):
+    owner=site["owner"]; domain=site["domain"]
+    selected=Path(site["php_selected"])
+    require(selected == Path(f"/home/{owner}/web/{domain}/public_html/bapx-php-anchor-a")
+            and selected.is_dir() and not selected.is_symlink()
+            and selected.stat().st_uid == site["uid"], "Unexpected PHP selected release")
+    for name in ("web/nginx/php-fpm/default.tpl", "web/nginx/php-fpm/default.stpl",
+                 "web/php-fpm/default.tpl"):
+        require((ROOT / "install/deb/templates" / name).read_bytes() ==
+                (HESTIA / "data/templates" / name).read_bytes(),
+                "Stock PHP template differs from reviewed source")
+    for name in ("bin/v-add-web-domain-backend", "bin/v-rebuild-web-domain",
+                 "bin/v-restart-web-backend", "func/domain.sh"):
+        require((ROOT / name).read_bytes() == (HESTIA / name).read_bytes(),
+                "Stock PHP command differs from reviewed source")
+    row=ns["native_row"](native,"v-list-web-domain",domain,owner,domain)
+    require(row["SSL"] == "yes" and row["SUSPENDED"] == "no"
+            and Path(row["CUSTOM_DOCROOT"]) == selected, "Native PHP root not selected")
+    web_conf=(HESTIA / "data/users" / owner / "web.conf").read_text().splitlines()
+    found=[line for line in web_conf if f"DOMAIN='{domain}'" in line]
+    require(len(found)==1 and f"CUSTOM_PHPROOT='{selected}'" in found[0],
+            "Native PHP root not bound to selected release")
+    pools=list(Path("/etc/php").glob(f"*/fpm/pool.d/{domain}.conf"))
+    require(len(pools)==1 and pools[0].is_file() and not pools[0].is_symlink()
+            and pools[0].stat().st_uid==0 and pools[0].parts[3]=="8.5",
+            "Expected exact reviewed PHP 8.5 tenant pool")
+    socket_path=Path(f"/run/php/php8.5-fpm-{domain}.sock")
+    lines=pools[0].read_text().splitlines()
+    required={f"user = {owner}",f"group = {owner}",f"listen = {socket_path}",
+              "listen.owner = www-data","listen.group = www-data","listen.mode = 0660"}
+    require(required.issubset(lines), "PHP-FPM listen or tenant identity differs from stock template")
+    roots=[line.split(" = ",1)[1].split(":") for line in lines
+           if line.startswith("php_admin_value[open_basedir] = ")]
+    private=Path(f"/home/{owner}/web/{domain}/private")
+    require(len(roots)==1 and str(selected) in roots[0] and str(private) in roots[0]
+            and str(selected.parent) not in roots[0],"Native PHP pool code/private root isolation differs")
+    ns["execute"]("systemctl","is-active","php8.5-fpm")
+    # Same bounded readiness loop as previously proven native PHP fixture.
+    import time
+    for attempt in range(30):
+        try:
+            st=socket_path.lstat()
+            require(stat.S_ISSOCK(st.st_mode) and (st.st_uid,st.st_gid,stat.S_IMODE(st.st_mode))==(33,33,0o660),
+                    "Reviewed PHP-FPM socket identity/permissions differ")
+            probe(ns,"max-php","php",200,"/index.php")
+            probe(ns,"max-php","php",200,"/")
+            print("PASS PHP anchor native docroot/reload, PHP 8.5 pool, tenant UID/group, www-data socket 0660, active service, strict index and root before Node startup")
+            return
+        except (FileNotFoundError,RuntimeError,OSError,http.client.HTTPException) as error:
+            if attempt==29:
+                raise RuntimeError(f"Native PHP 8.5 anchor did not pass exact socket/HTTPS readiness: {type(error).__name__}: {str(error)[:120]}") from None
+            time.sleep(1)
 
 def probe(ns, name, revision, expected_status, request_path):
     state = read_state()
@@ -172,8 +238,10 @@ def probe(ns, name, revision, expected_status, request_path):
     else:
         require(revision == site["kind"], "Invalid anchor revision")
     require(expected_status in {200, 404, 502}, "Invalid expected status")
-    require(request_path in {"/", "/index.js", "/.git/config", "/private/business"},
-            "Invalid request path")
+    allowed_paths = {"/", "/index.js", "/.git/config", "/private/business"}
+    if site["kind"] == "php":
+        allowed_paths.add("/index.php")
+    require(request_path in allowed_paths, "Invalid request path")
     # Every initial/setup/rebuild and final runtime uses signed guard; probes use
     # only exact cached local IP and independently generated strict CA/leaf.
     context = ssl.create_default_context(cafile=str(STATE / "ca.crt"))

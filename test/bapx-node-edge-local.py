@@ -434,6 +434,13 @@ def main():
     # Root-owned copy, only this exact relay file ever mounted to sidecars.
     relay_copy=base/"relay.mjs";relay_copy.write_bytes(relay.read_bytes());os.chown(relay_copy,0,0);relay_copy.chmod(0o444)
     config=panel("setup").stdout.decode().splitlines()
+    php_status=[line for line in config if line.startswith("BAPX_TLS_PASS max-php php 200 ") or line.startswith("PASS PHP anchor native docroot/reload,")]
+    need(len(php_status)>=3 and php_status[-3:]==[
+        "BAPX_TLS_PASS max-php php 200 /index.php",
+        "BAPX_TLS_PASS max-php php 200 /",
+        "PASS PHP anchor native docroot/reload, PHP 8.5 pool, tenant UID/group, www-data socket 0660, active service, strict index and root before Node startup"],
+        "Missing native PHP anchor baseline before Node startup")
+    for line in php_status[-3:]:print(line,flush=True)
     matches=[x[len("BAPX_PANEL_STATE "):] for x in config if x.startswith("BAPX_PANEL_STATE ")]
     need(len(matches)==1,"No native panel state receipt")
     sites=json.loads(matches[0]);need(set(sites)==set(NODE_KEYS)|set(ANCHORS),"Unexpected native site receipt")
