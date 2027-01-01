@@ -84,9 +84,9 @@ def maildir(address):
 
 def initialize():
     require(not any(ROOT.iterdir()), "refusing nonempty initialization target")
-    mkdir(ROOT, 0o750, group="mail")
+    mkdir(ROOT, 0o751, group="mail")
     for name in ["domains","tenants"]:
-        mkdir(ROOT/name, 0o750, group="mail")
+        mkdir(ROOT/name, 0o751, group="mail")
     mkdir(ROOT/"spool", 0o750, "Debian-exim", "Debian-exim")
     mkdir(ROOT/"logs", 0o750, "Debian-exim", "Debian-exim")
     mkdir(ROOT/"dovecot-state", 0o755)
@@ -99,7 +99,7 @@ def initialize():
         for p in [tenant, tenant/"mail", tenant/"mail"/domain]:
             mkdir(p, 0o750, group="mail")
         domain_dir = ROOT/"domains"/domain
-        mkdir(domain_dir, 0o750, group="mail")
+        mkdir(domain_dir, 0o751, group="mail")
         records = []
         for address in [x for x in (SENDER,SUPPORT,OTHER) if x.endswith("@"+domain)]:
             local, _ = address.split("@")
@@ -113,7 +113,7 @@ def initialize():
             for d in ["cur","new","tmp"]: mkdir(home/d, 0o700, owner, "mail")
             # Exact Hestia v-add-mail-account Dovecot 2.4 passwd schema.
             records.append(f"{local}:{hashed}:{owner}:mail::{home}:1:userdb_quota_storage_size=1M\n")
-        put(domain_dir/"passwd", "".join(records), 0o640, group="mail")
+        put(domain_dir/"passwd", "".join(records), 0o640, user="dovecot", group="mail")
     put(ROOT/"synthetic-passwords.json", json.dumps(passwords))
     put(ROOT/"initialized", "synthetic-only\n")
 
@@ -144,6 +144,8 @@ def configure():
     # trusted-loopback shortcut, remote routers, forwarding and system filter.
     config = """
 primary_hostname = mail.bapx.test
+add_environment = <; PATH=/bin:/usr/bin
+keep_environment =
 local_interfaces = 127.0.0.1
 daemon_smtp_ports = 2525
 disable_ipv6 = true
