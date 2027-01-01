@@ -146,6 +146,8 @@ def configure():
     # trusted-loopback shortcut, remote routers, forwarding and system filter.
     config = """
 primary_hostname = mail.bapx.test
+exim_user = Debian-exim
+exim_group = mail
 add_environment = <; PATH=/bin:/usr/bin
 keep_environment =
 local_interfaces = 127.0.0.1
@@ -421,6 +423,13 @@ def negative():
 
 def phase1():
     wait_ready()
+    settings=run(EXIM,"-bP","exim_user","exim_group",check=False)
+    print("EXIM RUNTIME IDENTITY", settings.stdout.strip(), flush=True)
+    for address in (SENDER,SUPPORT,OTHER):
+        result=run(EXIM,"-bt",address,check=False)
+        require(result.returncode==0 and "router = localuser" in result.stdout and "transport = local_delivery" in result.stdout,
+                "native synthetic route failed: "+result.stdout.strip()[-400:])
+    print("PASS: native synthetic addresses resolve to exact Hestia localuser/local_delivery only", flush=True)
     negative()
     inbound,_=send("outsider@external.test",SUPPORT,"synthetic incoming support")
     original,_=send(SENDER,SUPPORT,"synthetic noreply transaction",SENDER)
