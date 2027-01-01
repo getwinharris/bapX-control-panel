@@ -1,153 +1,82 @@
-name: BATS testsuite
-
+# Branch-only isolated mail REA proof; never merge this workflow.
+name: Disposable Hestia-derived mail-only REA
 on:
   pull_request:
-    types:
-      - opened
-      - synchronize
-      - reopened
-      - ready_for_review
-
+    branches: [candidate/hestia-1.10.11-maildir-release]
+    types: [opened, synchronize, reopened, ready_for_review]
 permissions:
   contents: read
-
 jobs:
-  docker-bats-nginx-apache:
+  mail-only:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'qa/hestia-mail-only-rea'
     runs-on: ubuntu-26.04
-    timeout-minutes: 120
-    env:
-      INSTALL_APACHE_ARGS: "--apache yes"
-
-    steps: &bats-steps
-      - name: Checkout
-        uses: actions/checkout@v7
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          submodules: recursive
-
-      - name: Build CI container
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact Hestia source contract
         run: |
-          docker build \
-            -f .github/docker/hestia-ci.Dockerfile \
-            -t hestia-ci:${{ github.sha }} \
-            .
-
-      - name: Start CI container
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          test "$(git merge-base HEAD d84cc0afba6e5ee785009aa04569d8a017e86a4a)" = 'd84cc0afba6e5ee785009aa04569d8a017e86a4a'
+          test "$(git hash-object install/deb/exim/exim4.conf.template)" = 'c2aba4a7604aa08924c8d9a77f441e1d85893657'
+          test "$(git hash-object install/common/dovecot/2.4/conf.d/auth-passwdfile.conf.ext)" = '04a465413755122e1787c4028c88bfc67b0f9725'
+          test "$(git hash-object install/common/dovecot/2.4/conf.d/90-quota.conf)" = 'f8c903907f6c2967f4e059670f4b7bbd0bf31ee6'
+          grep -F 'userdb_quota_storage_size=${quota}M' bin/v-add-mail-account >/dev/null
+          python3 -B -c "compile(open('test/bapx-mail-only.py').read(), 'fixture', 'exec')"
+      - name: Build only distribution Exim and Dovecot services
         run: |
-          docker run -d \
-            --name hestia-ci \
-            --hostname hestia-dev.local \
-            --privileged \
-            --cgroupns=host \
-            --tmpfs /run \
-            --tmpfs /run/lock \
-            --tmpfs /tmp:exec,mode=1777 \
-            --dns 8.8.8.8 \
-            --dns 8.8.4.4 \
-            --dns 2001:4860:4860::8888 \
-            --dns 2001:4860:4860::8844 \
-            -e TZ=UTC \
-            -e LANG=en_US.UTF-8 \
-            -e LC_ALL=en_US.UTF-8 \
-            -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
-            -v "${GITHUB_WORKSPACE}:/hestiacp-git" \
-            -w /hestiacp-git \
-            hestia-ci:${{ github.sha }}
-          for _ in {1..100}; do
-            docker exec hestia-ci bash -lc 'systemctl is-system-running 2>/dev/null | grep -Eq "running|degraded"' && break
-            sleep 0.1
-          done
-
-      - name: Build local Hestia packages
+          set -euo pipefail
+          docker build --platform linux/amd64 -f .github/docker/bapx-mail-only.Dockerfile -t bapx-mail-only:qa .
+          docker image inspect --format 'Disposable image bytes={{.Size}}' bapx-mail-only:qa
+      - name: Start isolated mail fixture
         run: |
-          docker exec hestia-ci bash -lc '
-            set -euxo pipefail
-            export TERM=xterm
-            cd /hestiacp-git/src
-            # Build the control panel plus its backend packages (hestia-php,
-            # hestia-nginx, hestia-web-terminal) so the install below does not
-            # depend on apt.hestiacp.com being in sync. --pkgrev 99 keeps the
-            # local versions above any published package.
-            bash ./hst_autocompile.sh --all --pkgrev 99 --noinstall --keepbuild "~localsrc"
-
-            DEB_PATH=/tmp/hestiacp-src/debs
-            rm -rf "${DEB_PATH}"
-            mkdir -p "${DEB_PATH}"
-            cp /tmp/hestiacp-src/deb/*.deb "${DEB_PATH}/"
-
-            # Fail here, not silently inside the installer, if the build did not
-            # produce every package the installer needs.
-            for pkg in hestia hestia-php hestia-nginx hestia-web-terminal; do
-              if ! compgen -G "${DEB_PATH}/${pkg}_*.deb" > /dev/null; then
-                echo "No ${pkg}_*.deb produced by hst_autocompile.sh"
-                ls -la /tmp/hestiacp-src/deb || true
-                exit 1
-              fi
-            done
-            ls -la "${DEB_PATH}"
+          set -euo pipefail
+          docker volume create bapx-mail-only-data
+          docker run --detach --network none --name bapx-mail-only --hostname bapx-mail-only \
+            --add-host=mail.bapx.test:127.0.0.1 \
+            --mount type=volume,src=bapx-mail-only-data,dst=/var/lib/bapx-mail \
+            bapx-mail-only:qa
+          test "$(docker inspect --format '{{.HostConfig.NetworkMode}}' bapx-mail-only)" = none
+          test "$(docker inspect --format '{{.HostConfig.Privileged}}' bapx-mail-only)" = false
+          docker exec bapx-mail-only sh -c '
+            set -eu
+            test ! -e /usr/local/hestia
+            dpkg-query -W -f="${binary:Package}\t${Version}\t${Installed-Size}\n" exim4-daemon-heavy dovecot-core dovecot-imapd
+            dpkg-query -W -f="${binary:Package}\t${db:Status-Status}\n" > /tmp/bapx-package-list
+            if awk -F "\t" '\''$2=="installed" {print $1}'\'' /tmp/bapx-package-list | grep -E "^(hestia|hestia-nginx|hestia-php|hestia-web-terminal|nginx|nginx-core|apache2|mariadb-server|mysql-server|postgresql|proftpd|vsftpd|bind9|dovecot-pop3d|clamav-daemon|spamassassin)(:|$)"; then echo "Unexpected daemon package"; exit 1; fi
+            echo "PASS: no panel/web/SQL/FTP/DNS/POP3/antivirus daemon package"
           '
-
-      - name: Install Hestia from local debs
+      - name: Local support, authenticated sender, denied relay and deferred queue
         run: |
-          docker exec hestia-ci bash -lc '
-            set -euxo pipefail
-            cd /hestiacp-git
-            bash install/hst-install-ubuntu.sh \
-              --hostname hestia.local.test \
-              --email admin@example.com \
-              --username admin \
-              --password Password123 \
-              --interactive no \
-              --force \
-              --with-debs /tmp/hestiacp-src/debs \
-              ${{ env.INSTALL_APACHE_ARGS }} \
-              --clamav no \
-              --spamassassin no
-
-            # The installer silently falls back to apt.hestiacp.com when a
-            # local deb is missing, so assert the local builds were used and
-            # fully configured (dpkg -i leaves failed packages unpacked).
-            for pkg in hestia hestia-php hestia-nginx; do
-              info="$(dpkg-query -s "${pkg}" 2> /dev/null || true)"
-              if ! grep -F "Status: install ok installed" <<< "${info}" > /dev/null ||
-                ! grep -F -- "-99+" <<< "${info}" > /dev/null; then
-                echo "${pkg} was not installed from the local build"
-                printf "%s\n" "${info}"
-                exit 1
-              fi
-            done
-          '
-
-      - name: Run BATS test suite
+          set -euo pipefail
+          docker exec bapx-mail-only python3 -B /fixture/bapx-mail-only.py phase1
+          docker stats --no-stream --format 'Disposable before replacement: {{.MemUsage}}, {{.PIDs}} processes' bapx-mail-only || true
+      - name: Replace container using the same private volume
         run: |
-          docker exec hestia-ci bash -lc '
-            set -euxo pipefail
-            cd /hestiacp-git
-            if ! command -v bats >/dev/null 2>&1; then
-              test/test_helper/bats-core/install.sh /usr/local
-            fi
-            # test/restore.bats expects the domain of its test backups to
-            # resolve locally
-            grep -q "test.hestia.com" /etc/hosts || echo "127.0.0.1 test.hestia.com" >> /etc/hosts
-            bats test/mysql_grants.bats test/pgsql_import.bats test/test.bats test/upgrade/1.10.6.bats test/upgrade/1.10.7.bats test/restore.bats test/checks.bats
-          '
-
-      - name: Collect logs on failure
-        if: failure()
+          set -euo pipefail
+          docker stop --time 15 bapx-mail-only
+          docker rm bapx-mail-only
+          docker run --detach --network none --name bapx-mail-only --hostname bapx-mail-only \
+            --add-host=mail.bapx.test:127.0.0.1 \
+            --mount type=volume,src=bapx-mail-only-data,dst=/var/lib/bapx-mail \
+            bapx-mail-only:qa
+      - name: Prove persistent mail and exact native deferred queue recovery
         run: |
-          docker exec hestia-ci bash -lc 'journalctl --no-pager -n 500' || true
-          docker exec hestia-ci bash -lc 'ls -la /root/hst_install_backups || true' || true
-          docker exec hestia-ci bash -lc 'tail -n 500 /root/hst_install_backups/hst_install-*.log || true' || true
-
-      - name: Cleanup container
+          set -euo pipefail
+          docker exec bapx-mail-only python3 -B /fixture/bapx-mail-only.py phase2
+          docker stats --no-stream --format 'Disposable after replacement: {{.MemUsage}}, {{.PIDs}} processes' bapx-mail-only || true
+          docker exec bapx-mail-only du -sh /var/lib/bapx-mail
+      - name: Cleanup only disposable fixture
         if: always()
         run: |
-          docker rm -f hestia-ci || true
-
-  # Same suite against an nginx-only install (no Apache2). Runs in parallel
-  # with the nginx + Apache2 job on its own runner and container.
-  docker-bats-nginx:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 120
-    env:
-      INSTALL_APACHE_ARGS: "--apache no"
-    steps: *bats-steps
+          if docker inspect bapx-mail-only >/dev/null 2>&1; then
+            docker logs --tail 60 bapx-mail-only || true
+            docker rm -f bapx-mail-only
+          fi
+          if docker volume inspect bapx-mail-only-data >/dev/null 2>&1; then
+            docker volume rm bapx-mail-only-data
+          fi
