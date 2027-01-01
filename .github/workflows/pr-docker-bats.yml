@@ -22,7 +22,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
           test "$(git merge-base HEAD d84cc0afba6e5ee785009aa04569d8a017e86a4a)" = 'd84cc0afba6e5ee785009aa04569d8a017e86a4a'
-          test "$(git hash-object install/deb/exim/exim4.conf.template)" = 'c2aba4a7604aa08924c8d9a77f441e1d85893657'
+          test "$(git hash-object install/deb/exim/exim4.conf.4.95.template)" = '12b29f3c3caa483d43850b6d091db6b01dd94159'
           test "$(git hash-object install/common/dovecot/2.4/conf.d/auth-passwdfile.conf.ext)" = '04a465413755122e1787c4028c88bfc67b0f9725'
           test "$(git hash-object install/common/dovecot/2.4/conf.d/90-quota.conf)" = 'f8c903907f6c2967f4e059670f4b7bbd0bf31ee6'
           grep -F 'userdb_quota_storage_size=${quota}M' bin/v-add-mail-account >/dev/null

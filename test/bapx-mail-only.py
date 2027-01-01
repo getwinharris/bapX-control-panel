@@ -126,14 +126,17 @@ def stanza(template, name):
 
 def configure():
     require((ROOT/"initialized").read_text() == "synthetic-only\n", "fixture state marker")
-    exim = (SOURCE/"exim4.conf.template").read_text()
+    exim = (SOURCE/"exim4.conf.4.95.template").read_text()
     localuser = stanza(exim, "localuser")
     transport = stanza(exim, "local_delivery")
-    old = '/mail/$domain/$local_part"'
-    require(transport.count(old) == 1 and "maildir_use_size_file" in transport, "stock Exim transport drift")
-    # Stable Hestia's Ubuntu installer changes path to direct passwd home for
-    # Dovecot 2.4. Keep the remaining native local delivery stanza unchanged.
-    transport = transport.replace(old, '"')
+    # Stable Ubuntu installer chooses the detainted 4.95 template for Exim
+    # 4.99. Apply its exact Dovecot 2.4 home-path substitution, not a raw
+    # domain expansion. The other router/transport bytes remain unmodified.
+    old = "  directory = \"${extract{5}{:}{${lookup{$local_part}lsearch{/etc/exim4/domains/${lookup{$domain}dsearch{/etc/exim4/domains/}}/passwd}}}}/mail/${lookup{$domain}dsearch{/etc/exim4/domains/}}/${lookup{$local_part}dsearch{${extract{5}{:}{${lookup{$local_part}lsearch{/etc/exim4/domains/${lookup{$domain}dsearch{/etc/exim4/domains/}}/passwd}}}}/mail/${lookup{$domain}dsearch{/etc/exim4/domains/}}}}\""
+    replacement = "  directory = \"${extract{5}{:}{${lookup{$local_part}lsearch{/etc/exim4/domains/${lookup{$domain}dsearch{/etc/exim4/domains/}}/passwd}}}}\""
+    require(transport.count(old) == 1 and "maildir_use_size_file" in transport
+            and "dsearch{/etc/exim4/domains/}" in localuser, "stock Exim transport drift")
+    transport = transport.replace(old, replacement)
     auth = "\n\n".join(stanza(exim,n) for n in ("dovecot_plain","dovecot_login"))
     require("driver = dovecot" in auth and "/run/dovecot/auth-client" in auth, "native auth seam drift")
     domain_link = Path("/etc/exim4/domains")
@@ -429,14 +432,16 @@ def phase1():
     for address in (SENDER,SUPPORT,OTHER):
         local,domain=address.split("@")
         file=f"/etc/exim4/domains/{domain}/passwd"
-        readable=run("runuser","-u","Debian-exim","--","test","-r",file,check=False).returncode==0
+        read_access=run("runuser","-u","Debian-exim","--","test","-r",file,check=False)
+        readable=read_access.returncode==0
         lookup=run(EXIM,"-be","${lookup{"+local+"}lsearch{"+file+"}{FOUND}{MISSING}}",check=False)
         print("DIRECT LOOKUP",address,"daemon-read",readable,"result",lookup.stdout.strip(),flush=True)
+        if not readable: print("DAEMON READ CHECK",read_access.returncode,read_access.stderr.strip()[-250:],flush=True)
         result=run(EXIM,"-bt",address,check=False)
         if result.returncode or "router = localuser" not in result.stdout:
             debug=run(EXIM,"-d+route+lookup","-bt",address,check=False)
             for line in debug.stderr.splitlines():
-                if re.search("condition|lookup failed|failed to open|permission denied|router declined|localuser router|no more routers",line,re.I):
+                if re.search("condition|lookup failed|failed to open|permission denied|taint|router declined|localuser router|no more routers",line,re.I):
                     print("ROUTER DIAGNOSTIC",re.sub(r"\{BLF-CRYPT\}\S+","[synthetic hash]",line)[-500:],flush=True)
         require(result.returncode==0 and "router = localuser" in result.stdout and "transport = local_delivery" in result.stdout,
                 "native synthetic route failed: "+result.stdout.strip()[-400:])

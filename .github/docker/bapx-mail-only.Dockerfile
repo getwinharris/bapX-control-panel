@@ -20,7 +20,7 @@ RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \
 	&& usermod -a -G mail dovecot \
 	&& mkdir -p /fixture/source /run/dovecot /var/lib/bapx-mail
 
-COPY install/deb/exim/exim4.conf.template /fixture/source/
+COPY install/deb/exim/exim4.conf.4.95.template /fixture/source/
 COPY install/common/dovecot/2.4/conf.d/auth-passwdfile.conf.ext /fixture/source/
 COPY install/common/dovecot/2.4/conf.d/90-quota.conf /fixture/source/
 COPY test/bapx-mail-only.py /fixture/
