@@ -63,14 +63,16 @@ def mkdir(path, mode=0o700, user="root", group="root"):
 def certs():
     p = ROOT / "tls"
     mkdir(p, 0o750, group="mail")
+    put(p/"ca.cnf", "[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\nCN=bapX disposable mail CA\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n")
     run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "7",
-        "-subj", "/CN=bapX disposable mail CA", "-keyout", str(p/"ca.key"), "-out", str(p/"ca.crt"))
+        "-config", str(p/"ca.cnf"), "-keyout", str(p/"ca.key"), "-out", str(p/"ca.crt"))
     run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN="+HOST,
         "-keyout", str(p/"leaf.key"), "-out", str(p/"leaf.csr"))
-    put(p/"leaf.ext", "subjectAltName=DNS:"+HOST+"\nextendedKeyUsage=serverAuth\n")
+    put(p/"leaf.ext", "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nsubjectAltName=DNS:"+HOST+"\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n")
     run("openssl", "x509", "-req", "-in", str(p/"leaf.csr"), "-CA", str(p/"ca.crt"),
         "-CAkey", str(p/"ca.key"), "-CAcreateserial", "-days", "5",
         "-out", str(p/"leaf.crt"), "-extfile", str(p/"leaf.ext"))
+    run("openssl","verify","-x509_strict","-purpose","sslserver","-verify_hostname",HOST,"-CAfile",str(p/"ca.crt"),str(p/"leaf.crt"))
     import grp
     os.chown(p/"leaf.key", 0, grp.getgrnam("mail").gr_gid)
     (p/"leaf.key").chmod(0o640)
@@ -302,7 +304,8 @@ def wait_ready():
             with imap(SUPPORT): pass
             return
         except (OSError, smtplib.SMTPException, imaplib.IMAP4.error) as exc:
-            last = type(exc).__name__ + " code=" + str(getattr(exc, "smtp_code", getattr(exc, "errno", "")))
+            last = type(exc).__name__ + " code=" + str(getattr(exc, "verify_code", getattr(exc, "smtp_code", getattr(exc, "errno", ""))))
+            if isinstance(exc, ssl.SSLCertVerificationError): last += " " + exc.verify_message
             time.sleep(.4)
     raise RuntimeError("restricted mail service not ready: " + last)
 
